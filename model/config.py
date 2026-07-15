@@ -1,4 +1,9 @@
-"""Configuration for the transformer model (V5: TP + SP + pipeline + MoE)."""
+"""Configuration for the transformer model (V6: TP + SP + pipeline + MoE).
+
+MoE now composes with sequence parallelism: the :class:`~model.moe.moe_layer.MoELayer`
+all-gathers the sequence shards so the experts see whole tokens (see its module
+docstring), so ``sequence_parallel`` and ``num_moe_experts`` can be set together.
+"""
 
 from __future__ import annotations
 

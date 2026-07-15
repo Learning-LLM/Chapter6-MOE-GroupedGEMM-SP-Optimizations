@@ -11,6 +11,16 @@ the other without any other change. The only extra behavior is the router's
 load-balancing loss, whose gradient is injected during the normal backward (see
 :class:`~model.moe.moe_utils.MoEAuxLossAutoScaler`).
 
+**Sequence parallelism.** Between transformer blocks the activation is sharded
+along the sequence dimension across the tensor-parallel group, so this layer
+receives a ``(batch, seq/tp, d_model)`` *shard*. The experts, though, each end
+in a row-parallel all-reduce sized by the number of tokens they received — so
+every rank must route the *same* tokens or the collectives mismatch and NCCL
+deadlocks. We solve this exactly like Megatron's **all-gather dispatcher**:
+all-gather the sequence shards so every rank holds the whole token set (identical
+routing, matching per-expert counts), run the experts, then scatter the output
+back to a sequence shard. See :meth:`forward`.
+
 This mirrors ``MoELayer`` in ``megatron/core/transformer/moe/moe_layer.py`` with
 all expert-parallel / inference / fp8 paths removed.
 """
@@ -23,6 +33,10 @@ import torch.nn as nn
 
 from .. import parallel_state as mpu
 from ..config import TransformerConfig
+from ..mappings import (
+    gather_from_sequence_parallel_region,
+    scatter_to_sequence_parallel_region,
+)
 from .experts import Experts
 from .router import TopKRouter
 from .token_dispatcher import MoETokenDispatcher
@@ -80,6 +94,24 @@ class MoELayer(nn.Module):
         return probs, routing_map
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        sequence_parallel = self.config.sequence_parallel_enabled
+
+        # --- All-gather dispatcher (sequence parallelism) -------------------- #
+        # Under SP the input is a sequence *shard*; gather the shards across the
+        # TP group so every rank sees the whole token set. This makes routing
+        # identical on every rank (so each expert's row-parallel all-reduce is the
+        # same size everywhere) and reduces to the plain, non-SP MoE computation.
+        #
+        # ``tensor_parallel_output_grad=False``: the experts' ``fc1`` runs with
+        # ``sequence_parallel=False``, so its ``copy_to_tensor_model_parallel``
+        # already all-reduces the input gradient across the TP group. The gather
+        # therefore receives the *full* (already-summed) gradient and only needs
+        # to take this rank's shard (a plain split), not reduce-scatter it.
+        if sequence_parallel:
+            hidden_states = gather_from_sequence_parallel_region(
+                hidden_states, tensor_parallel_output_grad=False
+            )
+
         batch, seq_len, d_model = hidden_states.shape
         # The router and dispatcher work on a flat list of tokens.
         tokens = hidden_states.reshape(-1, d_model)
@@ -92,4 +124,14 @@ class MoELayer(nn.Module):
         expert_output = self.experts(dispatched_tokens, tokens_per_expert)
         output = self.token_dispatcher.combine(expert_output)
 
-        return output.reshape(batch, seq_len, d_model)
+        output = output.reshape(batch, seq_len, d_model)
+
+        # Scatter the (now replicated) full-sequence output back to a shard, so
+        # the region between blocks stays sequence-parallel. This is a plain split
+        # (backward all-gathers): the experts already all-reduced their outputs, so
+        # the tensor is identical across the TP group here — we do not want to
+        # reduce again.
+        if sequence_parallel:
+            output = scatter_to_sequence_parallel_region(output)
+
+        return output

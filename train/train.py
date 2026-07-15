@@ -157,16 +157,6 @@ def main() -> None:
 
     if args.sequence_parallel and args.tensor_model_parallel_size <= 1:
         raise SystemExit("--sequence-parallel requires --tensor-model-parallel-size > 1")
-    if args.num_moe_experts is not None and args.sequence_parallel:
-        # The experts run on each TP rank's local tokens and combine their FFN
-        # shards with an all-reduce; under sequence parallelism each rank holds a
-        # *different* sequence shard, so that all-reduce would mix tokens. MoE +
-        # sequence parallel needs an explicit token all-gather (the "allgather"
-        # dispatcher) which we leave for a later chapter.
-        raise SystemExit(
-            "--num-moe-experts is not supported together with --sequence-parallel in "
-            "this chapter (use plain tensor/data/pipeline parallelism)."
-        )
     if args.sequence_parallel and args.seq_len % args.tensor_model_parallel_size != 0:
         raise SystemExit(
             f"--seq-len ({args.seq_len}) must be divisible by "
