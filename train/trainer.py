@@ -1,0 +1,463 @@
+"""Training loop with tensor, sequence, pipeline, and data parallelism.
+
+Megatron-style training does not wrap the model in ``DistributedDataParallel``
+when model parallelism is enabled — TP layers already insert the correct
+collectives in backward, the pipeline schedule handles cross-stage gradients,
+and we manually average gradients across the **data parallel** group after each
+step.
+
+* **TP/SP** — each TP group processes the same micro-batch but owns a shard of
+  the weights (and, with sequence parallelism, a shard of the sequence).
+* **PP** — the model is split by depth across stages; the 1F1B schedule in
+  ``model/pipeline_parallel.py`` streams micro-batches through the stages.
+* **DP** — different DP ranks see different batch shards via ``DistributedSampler``.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, DistributedSampler
+
+from model import parallel_state as mpu
+from model.moe import MoEAuxLossAutoScaler, collect_aux_losses_for_logging
+from model.pipeline_parallel import forward_backward_pipelining_without_interleaving
+from model.transformer import Transformer
+
+from .distributed import (
+    all_reduce_mean,
+    get_data_parallel_rank,
+    get_data_parallel_world_size,
+    get_pipeline_model_parallel_world_size,
+    get_world_size,
+    is_distributed,
+    is_main_process,
+    sync_gradients,
+    verify_initial_parameter_consistency,
+)
+
+
+@dataclass
+class TrainArgs:
+    output_dir: str = "checkpoints"
+    num_steps: int = 1000
+    batch_size: int = 8
+    num_microbatches: int = 1
+    seq_len: int = 256
+    learning_rate: float = 3e-4
+    min_lr_ratio: float = 0.1
+    warmup_steps: int = 100
+    weight_decay: float = 0.1
+    beta1: float = 0.9
+    beta2: float = 0.95
+    grad_clip: float = 1.0
+    log_every: int = 20
+    save_every: int = 500
+    seed: int = 0
+    use_amp: bool = True
+
+
+def _lr_at(step: int, args: TrainArgs) -> float:
+    if step < args.warmup_steps:
+        return args.learning_rate * (step + 1) / max(1, args.warmup_steps)
+    progress = (step - args.warmup_steps) / max(1, args.num_steps - args.warmup_steps)
+    progress = min(max(progress, 0.0), 1.0)
+    min_lr = args.learning_rate * args.min_lr_ratio
+    return min_lr + 0.5 * (args.learning_rate - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def _set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
+    for group in optimizer.param_groups:
+        group["lr"] = lr
+
+
+def _build_optimizer(model: torch.nn.Module, args: TrainArgs) -> torch.optim.AdamW:
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim < 2 or name.endswith(".bias"):
+            no_decay.append(param)
+        else:
+            decay.append(param)
+    groups = [
+        {"params": decay, "weight_decay": args.weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+    return torch.optim.AdamW(groups, lr=args.learning_rate, betas=(args.beta1, args.beta2))
+
+
+def _log(msg: str) -> None:
+    if is_main_process():
+        print(msg, flush=True)
+
+
+def _save_checkpoint(model: Transformer, path: Path, step: int) -> None:
+    """Write this rank's model shard (one piece of the TP x PP grid).
+
+    With model parallelism the full model is partitioned two ways:
+
+    * **TP** splits each layer's weights across the tensor-parallel group, so a
+      rank's ``state_dict()`` holds only its column/row slice of every parallel
+      ``Linear`` (LayerNorms etc. are replicated).
+    * **PP** splits the model by depth, so each pipeline stage owns a different
+      *set* of layers entirely.
+
+    A single rank therefore holds only the ``(pp_rank, tp_rank)`` block of the
+    model. Saving just global rank 0 would drop every other shard. We tag each
+    file with both indices so the grid of shards can be reassembled.
+    """
+    tp_rank = mpu.get_tensor_model_parallel_rank()
+    tp_size = mpu.get_tensor_model_parallel_world_size()
+    pp_rank = mpu.get_pipeline_model_parallel_rank()
+    pp_size = mpu.get_pipeline_model_parallel_world_size()
+    torch.save(
+        {
+            "model": model.state_dict(),
+            "step": step,
+            "tp_rank": tp_rank,
+            "tp_size": tp_size,
+            "pp_rank": pp_rank,
+            "pp_size": pp_size,
+        },
+        path,
+    )
+
+
+def _cross_entropy(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    # logits: (B, S, V) ; labels: (B, S)
+    return F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+
+
+def _build_loader(dataset, args, device, dp_rank, dp_world_size):
+    sampler = (
+        DistributedSampler(
+            dataset,
+            num_replicas=dp_world_size,
+            rank=dp_rank,
+            shuffle=True,
+            drop_last=True,
+        )
+        if is_distributed()
+        else None
+    )
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=(sampler is None),
+        sampler=sampler,
+        num_workers=2,
+        pin_memory=device.type == "cuda",
+        drop_last=True,
+    )
+    return loader, sampler
+
+
+def _infinite_microbatches(loader, sampler):
+    """Yield (input_ids, labels) micro-batches forever, advancing epochs.
+
+    All pipeline stages in a DP replica share the same sampler seed/shard, so
+    micro-batch ``m`` is identical across stages — the first stage embeds its
+    tokens, the last stage scores its labels, and they line up.
+    """
+    epoch = 0
+    while True:
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        epoch += 1
+        for batch in loader:
+            yield batch
+
+
+def train(
+    model: Transformer,
+    dataset: torch.utils.data.Dataset,
+    args: TrainArgs,
+    device: torch.device,
+) -> None:
+    pp_size = get_pipeline_model_parallel_world_size()
+    if pp_size > 1:
+        _train_pipeline(model, dataset, args, device)
+    else:
+        _train_single_stage(model, dataset, args, device)
+
+
+def _train_single_stage(
+    model: Transformer,
+    dataset: torch.utils.data.Dataset,
+    args: TrainArgs,
+    device: torch.device,
+) -> None:
+    """TP/SP/DP training with the whole model on every (TP) rank (pp == 1)."""
+    dp_rank = get_data_parallel_rank()
+    dp_world_size = get_data_parallel_world_size()
+    world_size = get_world_size()
+    # NOTE: RNG is seeded once at startup via model_parallel_manual_seed() (in
+    # train.main, before the model is built). We deliberately do NOT call
+    # torch.manual_seed() here: it would clobber the tracker's default stream and
+    # desync replicated-region dropout across the TP group.
+
+    loader, sampler = _build_loader(dataset, args, device, dp_rank, dp_world_size)
+
+    model.to(device)
+    model.train()
+
+    # Seeding (model_parallel_manual_seed, in train.main) already makes init
+    # consistent by construction; this *verifies* that contract rather than
+    # repairing it, and raises on any mismatch. Runs after .to(device) because the
+    # equality check broadcasts over the (NCCL) process group on-device.
+    verify_initial_parameter_consistency(model)
+
+    optimizer = _build_optimizer(model, args)
+
+    amp_enabled = args.use_amp and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled and amp_dtype == torch.float16)
+
+    output_dir = Path(args.output_dir)
+    # pp == 1 here, but TP can still be > 1: every TP rank owns a distinct shard
+    # and must save. DP replicas are identical, so only dp_rank 0 writes.
+    tp_rank = mpu.get_tensor_model_parallel_rank()
+    save_this_rank = get_data_parallel_rank() == 0
+    if save_this_rank:
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+    step = 0
+    epoch = 0
+    t0 = time.time()
+    running_loss = torch.zeros((), device=device)
+    running_aux = 0.0
+    running_tokens = 0
+
+    while step < args.num_steps:
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        epoch += 1
+        for input_ids, labels in loader:
+            if step >= args.num_steps:
+                break
+
+            input_ids = input_ids.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+
+            lr = _lr_at(step, args)
+            _set_lr(optimizer, lr)
+
+            optimizer.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                # input_ids: (B, S)  ->  logits: (B, S, V)
+                # B = batch size, S = seq_len, V = vocab_size
+                logits = model(input_ids)
+                loss = _cross_entropy(logits, labels)
+
+            # The MoE aux loss is not added to `loss`; its gradient is injected
+            # during backward by MoEAuxLossAutoScaler. The scale it injects must
+            # match the gradient the main loss starts backward with: the fp16
+            # GradScaler scale, or 1.0 for bf16/fp32.
+            aux_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
+            MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(aux_scale, device=device))
+
+            if scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                sync_gradients(model)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                sync_gradients(model)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                optimizer.step()
+
+            aux_losses = collect_aux_losses_for_logging()
+            if aux_losses:
+                running_aux += torch.stack(aux_losses).mean().item()
+
+            running_loss += loss.detach() * labels.numel()
+            running_tokens += labels.numel()
+
+            if (step + 1) % args.log_every == 0:
+                global_loss = all_reduce_mean(running_loss.clone())
+                global_tokens = running_tokens * dp_world_size
+                avg_loss = (global_loss / max(1, running_tokens)).item()
+                elapsed = time.time() - t0
+                tok_per_sec = global_tokens / max(elapsed, 1e-6)
+                aux_str = (
+                    f"aux {running_aux / args.log_every:.4f} | " if running_aux else ""
+                )
+                _log(
+                    f"step {step + 1:>6d}/{args.num_steps} | "
+                    f"loss {avg_loss:.4f} | "
+                    f"ppl {math.exp(min(avg_loss, 20)):.2f} | "
+                    f"{aux_str}"
+                    f"lr {lr:.2e} | "
+                    f"{tok_per_sec:,.0f} tok/s (global, {dp_world_size} DP × "
+                    f"{world_size // dp_world_size} TP = {world_size} ranks)"
+                )
+                running_loss.zero_()
+                running_aux = 0.0
+                running_tokens = 0
+                t0 = time.time()
+
+            if (step + 1) % args.save_every == 0 and save_this_rank:
+                ckpt = output_dir / f"step_{step + 1}_pp0_tp{tp_rank}.pt"
+                _save_checkpoint(model, ckpt, step + 1)
+                _log(f"  saved {mpu.get_tensor_model_parallel_world_size()} TP shard(s) at step {step + 1}")
+
+            step += 1
+
+    if save_this_rank:
+        final = output_dir / f"final_pp0_tp{tp_rank}.pt"
+        _save_checkpoint(model, final, step)
+    _log("training done; final checkpoint shards written (one per TP rank)")
+
+
+def _train_pipeline(
+    model: Transformer,
+    dataset: torch.utils.data.Dataset,
+    args: TrainArgs,
+    device: torch.device,
+) -> None:
+    """Pipeline-parallel training driven by the 1F1B schedule (pp > 1)."""
+    dp_rank = get_data_parallel_rank()
+    dp_world_size = get_data_parallel_world_size()
+    tp_size = mpu.get_tensor_model_parallel_world_size()
+    pp_size = mpu.get_pipeline_model_parallel_world_size()
+    pp_rank = mpu.get_pipeline_model_parallel_rank()
+    # NOTE: RNG is seeded once at startup via model_parallel_manual_seed() (in
+    # train.main, before the model is built). We deliberately do NOT call
+    # torch.manual_seed() here: it would clobber the tracker's default stream and
+    # desync replicated-region dropout across the TP group.
+
+    loader, sampler = _build_loader(dataset, args, device, dp_rank, dp_world_size)
+    data_iter = _infinite_microbatches(loader, sampler)
+
+    model.to(device)
+    model.train()
+
+    # Seeding (model_parallel_manual_seed, in train.main) already makes init
+    # consistent by construction; this *verifies* that contract rather than
+    # repairing it, and raises on any mismatch. Runs after .to(device) because the
+    # equality check broadcasts over the (NCCL) process group on-device.
+    verify_initial_parameter_consistency(model)
+
+    optimizer = _build_optimizer(model, args)
+
+    amp_enabled = args.use_amp and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
+    # Pipeline p2p tensors travel in the activation (autocast) dtype; bf16 needs
+    # no loss scaler, which keeps cross-micro-batch accumulation simple.
+    pp_dtype = amp_dtype if amp_enabled else torch.float32
+
+    # Inter-stage hidden state shape. With sequence parallelism the sequence is
+    # already sharded across the TP group, so stages exchange (B, S/tp, D).
+    seq_local = args.seq_len // tp_size if mpu.sequence_parallel_is_enabled() else args.seq_len
+    tensor_shape = (args.batch_size, seq_local, model.config.d_model)
+
+    num_microbatches = args.num_microbatches
+    if num_microbatches < pp_size:
+        _log(
+            f"warning: num_microbatches ({num_microbatches}) < pipeline stages "
+            f"({pp_size}); some GPUs will idle. Use >= {pp_size}."
+        )
+
+    output_dir = Path(args.output_dir)
+    tp_rank = mpu.get_tensor_model_parallel_rank()
+    # The model is sharded across the full TP x PP grid, so a shard must be saved
+    # for *every* (pp_rank, tp_rank) pair — not just tp_rank 0. DP replicas are
+    # identical, so only dp_rank 0 writes. That leaves tp_size x pp_size ranks
+    # writing, each its own block of the model.
+    save_this_rank = dp_rank == 0
+    if save_this_rank:
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+    # The loss only exists on the last stage; log from the last-stage rank that
+    # owns DP/TP index 0. This avoids a cross-stage collective for logging — the
+    # pipeline group is busy carrying p2p activations, and folding a loss
+    # all-reduce onto the same communicator is fragile.
+    is_logger = mpu.is_pipeline_last_stage() and dp_rank == 0 and tp_rank == 0
+    tokens_per_step = args.batch_size * num_microbatches * args.seq_len * dp_world_size
+
+    t0 = time.time()
+    running_loss = torch.zeros(1, device=device)
+    logged_steps = 0
+
+    # The pipeline path uses bf16 (no GradScaler) and scales each micro-batch
+    # loss by 1/num_microbatches, so the main backward starts with that grad.
+    # The MoE aux loss gradient (injected by MoEAuxLossAutoScaler) must match.
+    MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(1.0 / num_microbatches, device=device))
+
+    for step in range(args.num_steps):
+        lr = _lr_at(step, args)
+        _set_lr(optimizer, lr)
+        optimizer.zero_grad(set_to_none=True)
+
+        losses = forward_backward_pipelining_without_interleaving(
+            model=model,
+            data_iterator=data_iter,
+            loss_func=_cross_entropy,
+            num_microbatches=num_microbatches,
+            tensor_shape=tensor_shape,
+            device=device,
+            pp_dtype=pp_dtype,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+        )
+
+        sync_gradients(model)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        optimizer.step()
+
+        # Drain the per-step MoE aux-loss values so the tracker does not grow.
+        collect_aux_losses_for_logging()
+
+        # Average the per-micro-batch loss, then average across DP replicas (a
+        # collective over the *data-parallel* communicator, separate from the
+        # pipeline p2p). Only last-stage ranks reach this.
+        if mpu.is_pipeline_last_stage():
+            step_loss = torch.stack(losses).mean().reshape(1)
+            step_loss = all_reduce_mean(step_loss)
+            running_loss += step_loss
+            logged_steps += 1
+
+        if (step + 1) % args.log_every == 0:
+            elapsed = time.time() - t0
+            if is_logger:
+                avg_loss = (running_loss / max(1, logged_steps)).item()
+                tok_per_sec = tokens_per_step * logged_steps / max(elapsed, 1e-6)
+                print(
+                    f"step {step + 1:>6d}/{args.num_steps} | "
+                    f"loss {avg_loss:.4f} | "
+                    f"ppl {math.exp(min(avg_loss, 20)):.2f} | "
+                    f"lr {lr:.2e} | "
+                    f"{tok_per_sec:,.0f} tok/s (global, {dp_world_size} DP × "
+                    f"{tp_size} TP × {pp_size} PP = {get_world_size()} ranks, "
+                    f"{num_microbatches} micro-batches)",
+                    flush=True,
+                )
+            running_loss.zero_()
+            logged_steps = 0
+            t0 = time.time()
+
+        if (step + 1) % args.save_every == 0 and save_this_rank:
+            ckpt = output_dir / f"step_{step + 1}_pp{pp_rank}_tp{tp_rank}.pt"
+            _save_checkpoint(model, ckpt, step + 1)
+            if is_logger:
+                print(
+                    f"  saved {pp_size}x{tp_size} = {pp_size * tp_size} model shards "
+                    f"at step {step + 1}",
+                    flush=True,
+                )
+
+    if save_this_rank:
+        final = output_dir / f"final_pp{pp_rank}_tp{tp_rank}.pt"
+        _save_checkpoint(model, final, args.num_steps)
+    if is_logger:
+        print(f"training done ({pp_size}-stage pipeline)", flush=True)

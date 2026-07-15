@@ -1,0 +1,95 @@
+"""The MoE layer: a drop-in replacement for the dense MLP.
+
+It wires together the three pieces of a mixture of experts:
+
+    hidden ─► router ─► dispatch ─► experts ─► combine ─► output
+              (gate)    (permute)   (MLPs)    (unpermute)
+
+The contract matches :class:`~model.mlp.MLP` exactly — it takes ``(batch, seq,
+d_model)`` and returns the same shape — so a transformer block can swap one for
+the other without any other change. The only extra behavior is the router's
+load-balancing loss, whose gradient is injected during the normal backward (see
+:class:`~model.moe.moe_utils.MoEAuxLossAutoScaler`).
+
+This mirrors ``MoELayer`` in ``megatron/core/transformer/moe/moe_layer.py`` with
+all expert-parallel / inference / fp8 paths removed.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+
+from .. import parallel_state as mpu
+from ..config import TransformerConfig
+from .experts import Experts
+from .router import TopKRouter
+from .token_dispatcher import MoETokenDispatcher
+
+
+class MoELayer(nn.Module):
+    def __init__(self, config: TransformerConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.router = TopKRouter(config)
+        self.token_dispatcher = MoETokenDispatcher(
+            num_experts=config.num_moe_experts, topk=config.moe_router_topk
+        )
+        self.experts = Experts(config)
+
+    def _sync_routing_across_tp(
+        self, probs: torch.Tensor, routing_map: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Force the routing decision to be identical across the TP group.
+
+        Every TP rank sees the same tokens and (thanks to the replicated-param
+        broadcast at startup) the same router, so in exact arithmetic they route
+        identically. On real hardware, though, bf16 matmuls / attention kernels
+        can differ in the last bit across GPUs, and a single near-tie in the
+        top-k is enough to send one token to a different expert on one rank. That
+        makes the per-expert token counts disagree, and since each expert ends in
+        a row-parallel all-reduce sized by its token count, the TP ranks then post
+        mismatched collectives and NCCL deadlocks.
+
+        Broadcasting the routing decision from the group's first rank removes that
+        failure mode entirely. ``routing_map`` (a discrete mask) is copied as-is;
+        ``probs`` is overwritten with the source rank's values via a
+        straight-through estimator so every rank's router still receives the
+        combine-weight gradient and stays in sync.
+        """
+        if not (dist.is_available() and dist.is_initialized()):
+            return probs, routing_map
+        if not mpu.model_parallel_is_initialized():
+            return probs, routing_map
+        if mpu.get_tensor_model_parallel_world_size() <= 1:
+            return probs, routing_map
+
+        group = mpu.get_tensor_model_parallel_group()
+        src = dist.get_rank() - mpu.get_tensor_model_parallel_rank()
+
+        map_int = routing_map.int().contiguous()
+        dist.broadcast(map_int, src=src, group=group)
+        routing_map = map_int.bool()
+
+        probs_src = probs.detach().contiguous()
+        dist.broadcast(probs_src, src=src, group=group)
+        # Straight-through: value comes from the source rank, gradient flows to
+        # this rank's own router.
+        probs = probs + (probs_src - probs).detach()
+        return probs, routing_map
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        batch, seq_len, d_model = hidden_states.shape
+        # The router and dispatcher work on a flat list of tokens.
+        tokens = hidden_states.reshape(-1, d_model)
+
+        probs, routing_map = self.router(tokens)
+        probs, routing_map = self._sync_routing_across_tp(probs, routing_map)
+        dispatched_tokens, tokens_per_expert = self.token_dispatcher.dispatch(
+            tokens, probs, routing_map
+        )
+        expert_output = self.experts(dispatched_tokens, tokens_per_expert)
+        output = self.token_dispatcher.combine(expert_output)
+
+        return output.reshape(batch, seq_len, d_model)
