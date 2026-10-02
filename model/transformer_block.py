@@ -9,6 +9,7 @@ from .attention import MultiHeadAttention
 from .config import TransformerConfig
 from .mlp import MLP
 from .moe import MoELayer
+from .nvtx import nvtx_range
 from .tp_layers import SequenceParallelLayerNorm
 
 
@@ -21,6 +22,7 @@ class TransformerBlock(nn.Module):
         # The MoE layer is a drop-in replacement for the dense MLP: same input
         # and output shape, so only the feed-forward sublayer changes.
         self.mlp = MoELayer(config) if is_moe else MLP(config.d_model, config.d_ff, dropout=config.dropout)
+        self._mlp_nvtx_name = "moe-layer" if is_moe else "mlp"
 
     def forward(
         self,
@@ -29,6 +31,8 @@ class TransformerBlock(nn.Module):
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos=cos, sin=sin, attn_mask=attn_mask)
-        x = x + self.mlp(self.norm2(x))
+        with nvtx_range("attention"):
+            x = x + self.attn(self.norm1(x), cos=cos, sin=sin, attn_mask=attn_mask)
+        with nvtx_range(self._mlp_nvtx_name):
+            x = x + self.mlp(self.norm2(x))
         return x

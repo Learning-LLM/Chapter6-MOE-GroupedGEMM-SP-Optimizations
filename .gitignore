@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+
+# Saved model weights, and the Nsight reports / slurm logs a profiled run drops.
+checkpoints/
+*.nsys-rep
+*.sqlite

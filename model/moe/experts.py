@@ -17,6 +17,7 @@ import torch
 import torch.nn as nn
 
 from ..config import TransformerConfig
+from ..nvtx import nvtx_range
 from ..tp_layers import ColumnParallelLinear, RowParallelLinear
 
 
@@ -69,11 +70,18 @@ class Experts(nn.Module):
             tokens_per_expert: ``(num_experts,)`` rows owned by each expert, in
                 order — i.e. the split sizes of ``permuted_tokens``.
         """
-        counts = tokens_per_expert.tolist()
+        # .tolist() is a device->host copy, so it blocks until the router's
+        # kernels retire: on a timeline this range absorbs the routing work.
+        with nvtx_range("tokens-per-expert sync"):
+            counts = tokens_per_expert.tolist()
         outputs = []
         offset = 0
-        for expert, count in zip(self.local_experts, counts):
-            chunk = permuted_tokens[offset : offset + count]
-            outputs.append(expert(chunk))
+        for i, (expert, count) in enumerate(zip(self.local_experts, counts)):
+            # The token count is in the label so expert imbalance (the thing the
+            # aux loss fights) is visible straight off the timeline.
+            with nvtx_range(f"expert {i} ({count} tokens)"):
+                chunk = permuted_tokens[offset : offset + count]
+                outputs.append(expert(chunk))
             offset += count
-        return torch.cat(outputs, dim=0)
+        with nvtx_range("concat expert outputs"):
+            return torch.cat(outputs, dim=0)

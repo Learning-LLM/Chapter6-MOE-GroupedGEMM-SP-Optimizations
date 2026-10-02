@@ -29,6 +29,7 @@ import torch
 import torch.distributed as dist
 
 from . import parallel_state as mpu
+from .nvtx import nvtx_range
 
 
 # --------------------------------------------------------------------------- #
@@ -315,73 +316,101 @@ def forward_backward_pipelining_without_interleaving(
     output_tensors: list[torch.Tensor] = []
     losses: list[torch.Tensor] = []
 
+    # Micro-batch counters, used only to label the NVTX ranges. Forward and
+    # backward run out of lockstep under 1F1B, so they are counted separately —
+    # on the timeline you see "forward 3" sitting next to "backward 0".
+    fwd_index = 0
+    bwd_index = 0
+
     def _fwd(input_tensor):
-        batch = next(data_iterator)
-        output_tensor, loss = forward_step(
-            model,
-            batch,
-            input_tensor,
-            loss_func,
-            num_microbatches,
-            device,
-            amp_enabled=amp_enabled,
-            amp_dtype=amp_dtype,
-            pp_dtype=pp_dtype,
-        )
-        if loss is not None:
-            losses.append(loss)
-        return output_tensor
+        nonlocal fwd_index
+        with nvtx_range(f"forward {fwd_index}"):
+            fwd_index += 1
+            batch = next(data_iterator)
+            output_tensor, loss = forward_step(
+                model,
+                batch,
+                input_tensor,
+                loss_func,
+                num_microbatches,
+                device,
+                amp_enabled=amp_enabled,
+                amp_dtype=amp_dtype,
+                pp_dtype=pp_dtype,
+            )
+            if loss is not None:
+                losses.append(loss)
+            return output_tensor
+
+    def _bwd(input_tensor, output_tensor, output_tensor_grad):
+        nonlocal bwd_index
+        with nvtx_range(f"backward {bwd_index}"):
+            bwd_index += 1
+            return backward_step(input_tensor, output_tensor, output_tensor_grad)
 
     # ---- warmup: forwards only -------------------------------------------- #
-    for _ in range(num_warmup):
-        input_tensor = recv_forward(tensor_shape, pp_dtype, device)
-        output_tensor = _fwd(input_tensor)
-        send_forward(output_tensor, tensor_shape, pp_dtype, device)
-        if not forward_only:
+    with nvtx_range(f"warmup ({num_warmup} fwd)"):
+        for _ in range(num_warmup):
+            with nvtx_range("recv-forward"):
+                input_tensor = recv_forward(tensor_shape, pp_dtype, device)
+            output_tensor = _fwd(input_tensor)
+            with nvtx_range("send-forward"):
+                send_forward(output_tensor, tensor_shape, pp_dtype, device)
+            if not forward_only:
+                input_tensors.append(input_tensor)
+                output_tensors.append(output_tensor)
+
+    if num_remaining > 0:
+        with nvtx_range("recv-forward"):
+            input_tensor = recv_forward(tensor_shape, pp_dtype, device)
+
+    # ---- steady state: 1 forward + 1 backward ----------------------------- #
+    with nvtx_range(f"1f1b ({num_remaining} fwd+bwd)"):
+        for i in range(num_remaining):
+            last_iteration = i == num_remaining - 1
+            output_tensor = _fwd(input_tensor)
+
+            if forward_only:
+                with nvtx_range("send-forward"):
+                    send_forward(output_tensor, tensor_shape, pp_dtype, device)
+                if not last_iteration:
+                    with nvtx_range("recv-forward"):
+                        input_tensor = recv_forward(tensor_shape, pp_dtype, device)
+                continue
+
+            with nvtx_range("send-fwd-recv-bwd"):
+                output_tensor_grad = send_output_tensor_fwd_recv_grad_bkwd(
+                    output_tensor, tensor_shape, pp_dtype, device
+                )
+
             input_tensors.append(input_tensor)
             output_tensors.append(output_tensor)
 
-    if num_remaining > 0:
-        input_tensor = recv_forward(tensor_shape, pp_dtype, device)
+            # Backprop the oldest in-flight micro-batch (1F1B keeps memory bounded).
+            input_tensor = input_tensors.pop(0)
+            output_tensor = output_tensors.pop(0)
+            input_tensor_grad = _bwd(input_tensor, output_tensor, output_tensor_grad)
 
-    # ---- steady state: 1 forward + 1 backward ----------------------------- #
-    for i in range(num_remaining):
-        last_iteration = i == num_remaining - 1
-        output_tensor = _fwd(input_tensor)
-
-        if forward_only:
-            send_forward(output_tensor, tensor_shape, pp_dtype, device)
-            if not last_iteration:
-                input_tensor = recv_forward(tensor_shape, pp_dtype, device)
-            continue
-
-        output_tensor_grad = send_output_tensor_fwd_recv_grad_bkwd(
-            output_tensor, tensor_shape, pp_dtype, device
-        )
-
-        input_tensors.append(input_tensor)
-        output_tensors.append(output_tensor)
-
-        # Backprop the oldest in-flight micro-batch (1F1B keeps memory bounded).
-        input_tensor = input_tensors.pop(0)
-        output_tensor = output_tensors.pop(0)
-        input_tensor_grad = backward_step(input_tensor, output_tensor, output_tensor_grad)
-
-        if last_iteration:
-            input_tensor = None
-            send_backward(input_tensor_grad, tensor_shape, pp_dtype, device)
-        else:
-            input_tensor = send_grad_bkwd_recv_input_tensor_fwd(
-                input_tensor_grad, tensor_shape, pp_dtype, device
-            )
+            if last_iteration:
+                input_tensor = None
+                with nvtx_range("send-backward"):
+                    send_backward(input_tensor_grad, tensor_shape, pp_dtype, device)
+            else:
+                with nvtx_range("send-bwd-recv-fwd"):
+                    input_tensor = send_grad_bkwd_recv_input_tensor_fwd(
+                        input_tensor_grad, tensor_shape, pp_dtype, device
+                    )
 
     # ---- cooldown: backwards only ----------------------------------------- #
     if not forward_only:
-        for _ in range(num_warmup):
-            input_tensor = input_tensors.pop(0)
-            output_tensor = output_tensors.pop(0)
-            output_tensor_grad = recv_backward(tensor_shape, pp_dtype, device)
-            input_tensor_grad = backward_step(input_tensor, output_tensor, output_tensor_grad)
-            send_backward(input_tensor_grad, tensor_shape, pp_dtype, device)
+        with nvtx_range(f"cooldown ({num_warmup} bwd)"):
+            for _ in range(num_warmup):
+                input_tensor = input_tensors.pop(0)
+                output_tensor = output_tensors.pop(0)
+                with nvtx_range("recv-backward"):
+                    output_tensor_grad = recv_backward(tensor_shape, pp_dtype, device)
+                input_tensor_grad = _bwd(input_tensor, output_tensor, output_tensor_grad)
+                with nvtx_range("send-backward"):
+                    send_backward(input_tensor_grad, tensor_shape, pp_dtype, device)
 
     return losses

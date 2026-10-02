@@ -18,6 +18,7 @@ from .mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
 )
+from .nvtx import nvtx_range
 from .rotary_embedding import RotaryEmbedding
 from .tp_layers import ColumnParallelLinear, SequenceParallelLayerNorm
 from .transformer_block import TransformerBlock
@@ -62,6 +63,9 @@ class Transformer(nn.Module):
         # the pipeline rank so MoE-layer placement (config.is_moe_layer) is
         # computed against the *global* layer index.
         layer_offset = mpu.get_pipeline_model_parallel_rank() * config.num_layers_per_stage
+        # Kept for profiling labels, so a range reads "layer 5" (global index)
+        # rather than "layer 1" (this stage's index).
+        self.layer_offset = layer_offset
         self.blocks = nn.ModuleList(
             [
                 TransformerBlock(
@@ -128,32 +132,37 @@ class Transformer(nn.Module):
         device = input_ids.device
 
         if self.pre_process:
-            x = self.token_embedding(input_ids)
-            x = self.embed_dropout(x)
-            x = self._maybe_shard_sequence(x)
+            with nvtx_range("embedding"):
+                x = self.token_embedding(input_ids)
+                x = self.embed_dropout(x)
+                x = self._maybe_shard_sequence(x)
         else:
             assert self.input_tensor is not None, "non-first stage needs set_input_tensor()"
             x = self.input_tensor
 
-        cos, sin = self.rotary(seq_len)
+        with nvtx_range("rotary+mask"):
+            cos, sin = self.rotary(seq_len)
 
-        attn_mask = self._causal_mask(seq_len, device)
-        if attention_mask is not None:
-            key_padding = (1.0 - attention_mask.float()).unsqueeze(1).unsqueeze(2)
-            key_padding = key_padding.masked_fill(key_padding.bool(), float("-inf"))
-            attn_mask = attn_mask + key_padding
+            attn_mask = self._causal_mask(seq_len, device)
+            if attention_mask is not None:
+                key_padding = (1.0 - attention_mask.float()).unsqueeze(1).unsqueeze(2)
+                key_padding = key_padding.masked_fill(key_padding.bool(), float("-inf"))
+                attn_mask = attn_mask + key_padding
 
-        for block in self.blocks:
-            x = block(x, cos=cos, sin=sin, attn_mask=attn_mask)
+        for i, block in enumerate(self.blocks):
+            with nvtx_range(f"layer {self.layer_offset + i}"):
+                x = block(x, cos=cos, sin=sin, attn_mask=attn_mask)
 
         if not self.post_process:
             # Hand the hidden state to the next pipeline stage.
             return x
 
-        x = self.final_norm(x)
-        if self.config.sequence_parallel_enabled:
-            x = gather_from_sequence_parallel_region(x)
-        logits = self.lm_head(x)
+        with nvtx_range("final-norm"):
+            x = self.final_norm(x)
+            if self.config.sequence_parallel_enabled:
+                x = gather_from_sequence_parallel_region(x)
+        with nvtx_range("lm-head"):
+            logits = self.lm_head(x)
         return logits
 
     @torch.no_grad()

@@ -12,7 +12,7 @@ from transformers import AutoTokenizer
 
 @dataclass
 class DatasetArgs:
-    dataset_name: str = "wikitext"
+    dataset_name: str = "Salesforce/wikitext"
     dataset_config: str = "wikitext-2-raw-v1"
     split: str = "train"
     tokenizer_name: str = "gpt2"

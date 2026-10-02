@@ -26,6 +26,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 from model import parallel_state as mpu
 from model.moe import MoEAuxLossAutoScaler, collect_aux_losses_for_logging
+from model.nvtx import nvtx_range
 from model.pipeline_parallel import forward_backward_pipelining_without_interleaving
 from model.transformer import Transformer
 
@@ -40,6 +41,7 @@ from .distributed import (
     sync_gradients,
     verify_initial_parameter_consistency,
 )
+from .profiling import CaptureRange
 
 
 @dataclass
@@ -60,6 +62,11 @@ class TrainArgs:
     save_every: int = 500
     seed: int = 0
     use_amp: bool = True
+    # Nsight capture window (1-based, inclusive). None disables it; see
+    # train/profiling.py for the matching nsys flags.
+    profile_start_step: int | None = None
+    profile_stop_step: int | None = None
+    profile_ranks: tuple[int, ...] | None = None
 
 
 def _lr_at(step: int, args: TrainArgs) -> float:
@@ -218,6 +225,7 @@ def _train_single_stage(
     amp_enabled = args.use_amp and device.type == "cuda"
     amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled and amp_dtype == torch.float16)
+    capture = CaptureRange.from_args(args, device)
 
     output_dir = Path(args.output_dir)
     # pp == 1 here, but TP can still be > 1: every TP rank owns a distinct shard
@@ -242,39 +250,60 @@ def _train_single_stage(
             if step >= args.num_steps:
                 break
 
-            input_ids = input_ids.to(device, non_blocking=True)
-            labels = labels.to(device, non_blocking=True)
+            capture.step_begin(step)
 
-            lr = _lr_at(step, args)
-            _set_lr(optimizer, lr)
+            # One NVTX range per optimizer step, so an Nsight timeline reads
+            # "train-step 1", "train-step 2", ... at the top level. Logging and
+            # checkpointing stay outside it to keep the step width honest.
+            with nvtx_range(f"train-step {step + 1}"):
+                with nvtx_range("data-to-device"):
+                    input_ids = input_ids.to(device, non_blocking=True)
+                    labels = labels.to(device, non_blocking=True)
 
-            optimizer.zero_grad(set_to_none=True)
+                lr = _lr_at(step, args)
+                _set_lr(optimizer, lr)
 
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                # input_ids: (B, S)  ->  logits: (B, S, V)
-                # B = batch size, S = seq_len, V = vocab_size
-                logits = model(input_ids)
-                loss = _cross_entropy(logits, labels)
+                optimizer.zero_grad(set_to_none=True)
 
-            # The MoE aux loss is not added to `loss`; its gradient is injected
-            # during backward by MoEAuxLossAutoScaler. The scale it injects must
-            # match the gradient the main loss starts backward with: the fp16
-            # GradScaler scale, or 1.0 for bf16/fp32.
-            aux_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
-            MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(aux_scale, device=device))
+                with nvtx_range("forward"):
+                    with torch.amp.autocast(
+                        device_type=device.type, dtype=amp_dtype, enabled=amp_enabled
+                    ):
+                        # input_ids: (B, S)  ->  logits: (B, S, V)
+                        # B = batch size, S = seq_len, V = vocab_size
+                        logits = model(input_ids)
+                        loss = _cross_entropy(logits, labels)
 
-            if scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                sync_gradients(model)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                sync_gradients(model)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                optimizer.step()
+                # The MoE aux loss is not added to `loss`; its gradient is injected
+                # during backward by MoEAuxLossAutoScaler. The scale it injects must
+                # match the gradient the main loss starts backward with: the fp16
+                # GradScaler scale, or 1.0 for bf16/fp32.
+                aux_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
+                MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(aux_scale, device=device))
+
+                # Autograd replays the graph from C++, so the module-level ranges
+                # do not nest under here: everything backward launches lands in
+                # this one range.
+                if scaler.is_enabled():
+                    with nvtx_range("backward"):
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                    with nvtx_range("grad-sync"):
+                        sync_gradients(model)
+                    with nvtx_range("optimizer"):
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                        scaler.step(optimizer)
+                        scaler.update()
+                else:
+                    with nvtx_range("backward"):
+                        loss.backward()
+                    with nvtx_range("grad-sync"):
+                        sync_gradients(model)
+                    with nvtx_range("optimizer"):
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                        optimizer.step()
+
+            capture.step_end(step)
 
             aux_losses = collect_aux_losses_for_logging()
             if aux_losses:
@@ -312,6 +341,8 @@ def _train_single_stage(
                 _log(f"  saved {mpu.get_tensor_model_parallel_world_size()} TP shard(s) at step {step + 1}")
 
             step += 1
+
+    capture.close()
 
     if save_this_rank:
         final = output_dir / f"final_pp0_tp{tp_rank}.pt"
@@ -393,27 +424,37 @@ def _train_pipeline(
     # loss by 1/num_microbatches, so the main backward starts with that grad.
     # The MoE aux loss gradient (injected by MoEAuxLossAutoScaler) must match.
     MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(1.0 / num_microbatches, device=device))
+    capture = CaptureRange.from_args(args, device)
 
     for step in range(args.num_steps):
-        lr = _lr_at(step, args)
-        _set_lr(optimizer, lr)
-        optimizer.zero_grad(set_to_none=True)
+        capture.step_begin(step)
 
-        losses = forward_backward_pipelining_without_interleaving(
-            model=model,
-            data_iterator=data_iter,
-            loss_func=_cross_entropy,
-            num_microbatches=num_microbatches,
-            tensor_shape=tensor_shape,
-            device=device,
-            pp_dtype=pp_dtype,
-            amp_enabled=amp_enabled,
-            amp_dtype=amp_dtype,
-        )
+        with nvtx_range(f"train-step {step + 1}"):
+            lr = _lr_at(step, args)
+            _set_lr(optimizer, lr)
+            optimizer.zero_grad(set_to_none=True)
 
-        sync_gradients(model)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-        optimizer.step()
+            # The schedule pushes its own warmup / 1F1B / cooldown and
+            # per-micro-batch ranges inside this one.
+            losses = forward_backward_pipelining_without_interleaving(
+                model=model,
+                data_iterator=data_iter,
+                loss_func=_cross_entropy,
+                num_microbatches=num_microbatches,
+                tensor_shape=tensor_shape,
+                device=device,
+                pp_dtype=pp_dtype,
+                amp_enabled=amp_enabled,
+                amp_dtype=amp_dtype,
+            )
+
+            with nvtx_range("grad-sync"):
+                sync_gradients(model)
+            with nvtx_range("optimizer"):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                optimizer.step()
+
+        capture.step_end(step)
 
         # Drain the per-step MoE aux-loss values so the tracker does not grow.
         collect_aux_losses_for_logging()
@@ -455,6 +496,8 @@ def _train_pipeline(
                     f"at step {step + 1}",
                     flush=True,
                 )
+
+    capture.close()
 
     if save_this_rank:
         final = output_dir / f"final_pp{pp_rank}_tp{tp_rank}.pt"

@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..config import TransformerConfig
+from ..nvtx import nvtx_range
 from .moe_utils import (
     MoEAuxLossAutoScaler,
     compute_aux_loss_scores,
@@ -93,13 +94,17 @@ class TopKRouter(nn.Module):
         Returns ``(probs, routing_map)`` both shaped ``(num_tokens, num_experts)``:
         the sparse combine weights and the boolean expert-selection mask.
         """
-        logits = self.gating(x)
-        logits = self._apply_z_loss(logits)
-        probs, routing_map = topk_routing_with_score_function(
-            logits,
-            self.topk,
-            use_pre_softmax=self.use_pre_softmax,
-            score_function=self.score_function,
-        )
-        probs = self._apply_aux_loss(probs, logits, routing_map)
+        with nvtx_range("gating"):
+            logits = self.gating(x)
+        with nvtx_range("z-loss"):
+            logits = self._apply_z_loss(logits)
+        with nvtx_range("topk"):
+            probs, routing_map = topk_routing_with_score_function(
+                logits,
+                self.topk,
+                use_pre_softmax=self.use_pre_softmax,
+                score_function=self.score_function,
+            )
+        with nvtx_range("aux-loss"):
+            probs = self._apply_aux_loss(probs, logits, routing_map)
         return probs, routing_map

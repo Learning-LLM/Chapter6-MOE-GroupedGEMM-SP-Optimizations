@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from . import parallel_state as mpu
 from .mappings import gather_from_sequence_parallel_region
+from .nvtx import nvtx_range
 from .random import tensor_model_parallel_rng
 from .rotary_embedding import apply_rotary_emb
 from .tp_layers import ColumnParallelLinear, RowParallelLinear
@@ -68,28 +69,35 @@ class MultiHeadAttention(nn.Module):
     ) -> torch.Tensor:
         """Self-attention on ``x`` of shape ``(batch, seq, d_model)`` or a sequence shard."""
         if self.sequence_parallel:
-            x = gather_from_sequence_parallel_region(x)
+            with nvtx_range("sp-all-gather"):
+                x = gather_from_sequence_parallel_region(x)
 
-        q = self._split_heads(self.q_proj(x))
-        k = self._split_heads(self.k_proj(x))
-        v = self._split_heads(self.v_proj(x))
+        with nvtx_range("qkv-proj"):
+            q = self._split_heads(self.q_proj(x))
+            k = self._split_heads(self.k_proj(x))
+            v = self._split_heads(self.v_proj(x))
 
-        q = apply_rotary_emb(q, cos, sin)
-        k = apply_rotary_emb(k, cos, sin)
+        with nvtx_range("rope"):
+            q = apply_rotary_emb(q, cos, sin)
+            k = apply_rotary_emb(k, cos, sin)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
-        if attn_mask is not None:
-            scores = scores + attn_mask
+        with nvtx_range("qk-scores"):
+            scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
+            if attn_mask is not None:
+                scores = scores + attn_mask
 
-        attn = F.softmax(scores, dim=-1)
-        # attn is over this rank's *own* heads (num_heads_per_partition), a
-        # tensor-parallel region: fork to the tp-rank-offset RNG so the mask over
-        # the full head set is i.i.d. rather than the same pattern on every rank.
-        with tensor_model_parallel_rng():
-            attn = self.attn_dropout(attn)
+        with nvtx_range("softmax+dropout"):
+            attn = F.softmax(scores, dim=-1)
+            # attn is over this rank's *own* heads (num_heads_per_partition), a
+            # tensor-parallel region: fork to the tp-rank-offset RNG so the mask over
+            # the full head set is i.i.d. rather than the same pattern on every rank.
+            with tensor_model_parallel_rng():
+                attn = self.attn_dropout(attn)
 
-        context = torch.matmul(attn, v)
-        out = self.out_proj(self._merge_heads(context))
+        with nvtx_range("attn-v"):
+            context = torch.matmul(attn, v)
+        with nvtx_range("out-proj"):
+            out = self.out_proj(self._merge_heads(context))
         # out_proj (row-parallel) all-reduces -> replicated output, so this
         # dropout stays on the default RNG to stay identical across the TP group.
         out = self.resid_dropout(out)

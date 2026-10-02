@@ -37,6 +37,7 @@ from ..mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
 )
+from ..nvtx import nvtx_range
 from .experts import Experts
 from .router import TopKRouter
 from .token_dispatcher import MoETokenDispatcher
@@ -108,21 +109,27 @@ class MoELayer(nn.Module):
         # therefore receives the *full* (already-summed) gradient and only needs
         # to take this rank's shard (a plain split), not reduce-scatter it.
         if sequence_parallel:
-            hidden_states = gather_from_sequence_parallel_region(
-                hidden_states, tensor_parallel_output_grad=False
-            )
+            with nvtx_range("sp-all-gather"):
+                hidden_states = gather_from_sequence_parallel_region(
+                    hidden_states, tensor_parallel_output_grad=False
+                )
 
         batch, seq_len, d_model = hidden_states.shape
         # The router and dispatcher work on a flat list of tokens.
         tokens = hidden_states.reshape(-1, d_model)
 
-        probs, routing_map = self.router(tokens)
-        probs, routing_map = self._sync_routing_across_tp(probs, routing_map)
-        dispatched_tokens, tokens_per_expert = self.token_dispatcher.dispatch(
-            tokens, probs, routing_map
-        )
-        expert_output = self.experts(dispatched_tokens, tokens_per_expert)
-        output = self.token_dispatcher.combine(expert_output)
+        with nvtx_range("router"):
+            probs, routing_map = self.router(tokens)
+        with nvtx_range("routing-sync"):
+            probs, routing_map = self._sync_routing_across_tp(probs, routing_map)
+        with nvtx_range("dispatch"):
+            dispatched_tokens, tokens_per_expert = self.token_dispatcher.dispatch(
+                tokens, probs, routing_map
+            )
+        with nvtx_range("experts"):
+            expert_output = self.experts(dispatched_tokens, tokens_per_expert)
+        with nvtx_range("combine"):
+            output = self.token_dispatcher.combine(expert_output)
 
         output = output.reshape(batch, seq_len, d_model)
 
@@ -132,6 +139,7 @@ class MoELayer(nn.Module):
         # the tensor is identical across the TP group here — we do not want to
         # reduce again.
         if sequence_parallel:
-            output = scatter_to_sequence_parallel_region(output)
+            with nvtx_range("sp-scatter"):
+                output = scatter_to_sequence_parallel_region(output)
 
         return output

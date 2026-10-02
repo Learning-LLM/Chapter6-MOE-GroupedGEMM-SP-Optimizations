@@ -26,6 +26,7 @@ os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
 import torch
 
 from model.config import TransformerConfig
+from model.nvtx import set_nvtx_enabled
 from model.random import model_parallel_manual_seed
 from model.transformer import Transformer
 
@@ -44,7 +45,7 @@ from .trainer import TrainArgs, train
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
 
-    parser.add_argument("--dataset-name", default="wikitext")
+    parser.add_argument("--dataset-name", default="Salesforce/wikitext")
     parser.add_argument("--dataset-config", default="wikitext-2-raw-v1")
     parser.add_argument("--tokenizer-name", default="gpt2")
     parser.add_argument("--cache-dir", default=None)
@@ -130,7 +131,6 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="1 = every layer is MoE; N = every Nth layer is MoE.",
     )
-
     parser.add_argument("--num-steps", type=int, default=1000)
     parser.add_argument(
         "--batch-size",
@@ -148,12 +148,69 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", default="checkpoints")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-amp", action="store_true", help="Disable mixed precision.")
+    parser.add_argument(
+        "--no-nvtx",
+        action="store_true",
+        help="Disable NVTX range annotations (train-step / attention / MoE phases). "
+        "They are on by default and cost a no-op call when not profiling.",
+    )
+    parser.add_argument(
+        "--profile-start-step",
+        type=int,
+        default=None,
+        help="Start CUDA profiler collection immediately before this 1-based step.",
+    )
+    parser.add_argument(
+        "--profile-stop-step",
+        type=int,
+        default=None,
+        help="Stop CUDA profiler collection immediately after this 1-based step "
+        "(defaults to the start step).",
+    )
+    parser.add_argument(
+        "--profile-ranks",
+        type=int,
+        nargs="+",
+        default=None,
+        metavar="RANK",
+        help="Global ranks that emit profiler data, for example "
+        "'--profile-ranks 0' or '--profile-ranks 0 2'. "
+        "All ranks still synchronize at the capture boundaries.",
+    )
 
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+
+    set_nvtx_enabled(not args.no_nvtx)
+
+    if args.profile_start_step is not None:
+        if args.profile_start_step < 1:
+            raise SystemExit("--profile-start-step must be at least 1")
+        if args.profile_stop_step is None:
+            args.profile_stop_step = args.profile_start_step
+        if args.profile_stop_step < args.profile_start_step:
+            raise SystemExit("--profile-stop-step must be >= --profile-start-step")
+        if args.profile_stop_step > args.num_steps:
+            raise SystemExit("--profile-stop-step must be <= --num-steps")
+    elif args.profile_stop_step is not None:
+        raise SystemExit("--profile-stop-step requires --profile-start-step")
+
+    if args.profile_ranks is not None:
+        if args.profile_start_step is None:
+            raise SystemExit("--profile-ranks requires --profile-start-step")
+        world_size = get_world_size()
+        invalid_ranks = sorted(
+            {rank for rank in args.profile_ranks if rank < 0 or rank >= world_size}
+        )
+        if invalid_ranks:
+            raise SystemExit(
+                f"--profile-ranks contains ranks outside [0, {world_size - 1}]: "
+                f"{invalid_ranks}"
+            )
+        args.profile_ranks = tuple(sorted(set(args.profile_ranks)))
 
     if args.sequence_parallel and args.tensor_model_parallel_size <= 1:
         raise SystemExit("--sequence-parallel requires --tensor-model-parallel-size > 1")
@@ -264,6 +321,9 @@ def main() -> None:
             save_every=args.save_every,
             seed=args.seed,
             use_amp=not args.no_amp,
+            profile_start_step=args.profile_start_step,
+            profile_stop_step=args.profile_stop_step,
+            profile_ranks=args.profile_ranks,
         )
 
         train(model, dataset, train_args, device)
