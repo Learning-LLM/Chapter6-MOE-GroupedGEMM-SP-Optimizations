@@ -131,6 +131,13 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="1 = every layer is MoE; N = every Nth layer is MoE.",
     )
+    parser.add_argument(
+        "--moe-grouped-gemm",
+        action="store_true",
+        help="Run the expert bank as two grouped GEMMs instead of a Python "
+        "loop over per-expert MLPs (same math, far fewer kernel launches).",
+    )
+
     parser.add_argument("--num-steps", type=int, default=1000)
     parser.add_argument(
         "--batch-size",
@@ -284,12 +291,14 @@ def main() -> None:
             moe_aux_loss_coeff=args.moe_aux_loss_coeff,
             moe_z_loss_coeff=args.moe_z_loss_coeff,
             moe_layer_freq=args.moe_layer_freq,
+            moe_grouped_gemm=args.moe_grouped_gemm,
         )
         if is_main_process() and args.num_moe_experts is not None:
             print(
                 f"MoE: {args.num_moe_experts} experts, top-{args.moe_router_topk}, "
                 f"every {args.moe_layer_freq} layer(s), "
-                f"aux_loss_coeff={args.moe_aux_loss_coeff}",
+                f"aux_loss_coeff={args.moe_aux_loss_coeff}, "
+                f"experts={'grouped GEMM' if args.moe_grouped_gemm else 'sequential loop'}",
                 flush=True,
             )
         if is_main_process() and config.vocab_size != dataset.vocab_size:

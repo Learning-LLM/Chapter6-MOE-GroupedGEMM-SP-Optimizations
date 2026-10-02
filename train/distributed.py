@@ -185,6 +185,12 @@ def verify_initial_parameter_consistency(model: torch.nn.Module) -> None:
             # Everything else holds only replicated params (embedding, LayerNorm,
             # ...); recurse=False so each param is checked once.
             for pname, param in module.named_parameters(recurse=False):
+                # A module can hold both kinds at once — GroupedExperts stacks
+                # column-parallel, row-parallel, and replicated tensors side by
+                # side — so shards flag themselves instead of being inferred
+                # from the module type. They are meant to differ across TP.
+                if getattr(param, "tensor_model_parallel", False):
+                    continue
                 name = f"{module_name}.{pname}" if module_name else pname
                 _assert_matches_src(param, name, tp_src, tp_group, "TP")
                 checked += 1

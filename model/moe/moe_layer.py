@@ -38,7 +38,7 @@ from ..mappings import (
     scatter_to_sequence_parallel_region,
 )
 from ..nvtx import nvtx_range
-from .experts import Experts
+from .experts import build_experts
 from .router import TopKRouter
 from .token_dispatcher import MoETokenDispatcher
 
@@ -51,7 +51,8 @@ class MoELayer(nn.Module):
         self.token_dispatcher = MoETokenDispatcher(
             num_experts=config.num_moe_experts, topk=config.moe_router_topk
         )
-        self.experts = Experts(config)
+        # Sequential per-expert MLPs, or one grouped GEMM over the whole bank.
+        self.experts = build_experts(config)
 
     def _sync_routing_across_tp(
         self, probs: torch.Tensor, routing_map: torch.Tensor

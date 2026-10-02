@@ -8,7 +8,8 @@
 - [Part 3 — A forward pass, in shapes](#part-3--a-forward-pass-in-shapes)
 - [Part 4 — Getting the backward pass right](#part-4--getting-the-backward-pass-right)
 - [Part 5 — Why it does not deadlock](#part-5--why-it-does-not-deadlock)
-- [Part 6 — How to run](#part-6--how-to-run)
+- [Part 6 — Grouped GEMM: the expert loop becomes two kernels](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)
+- [Part 7 — How to run](#part-7--how-to-run)
 - [Roadmap for this chapter](#roadmap-for-this-chapter)
 
 ---
@@ -29,14 +30,17 @@ Megatron uses (`MoEAllGatherTokenDispatcher`).
 | --- | --- | --- |
 | SP + MoE | hard error at startup | **supported** |
 | [`model/moe/moe_layer.py`](model/moe/moe_layer.py) | flatten → route → experts → combine | **+ all-gather the sequence shards in, scatter back out** |
+| [`model/moe/experts.py`](model/moe/experts.py) | Python loop over per-expert MLPs | **+ optional grouped GEMM over the whole bank** (`--moe-grouped-gemm`) |
 | [`train/train.py`](train/train.py) | guard rejecting `--sequence-parallel` with MoE | guard removed |
-| Everything else (router, experts, permute/unpermute, aux loss) | — | **unchanged** |
+| Everything else (router, permute/unpermute, aux loss) | — | **unchanged** |
 
-The router, the experts, the permute/unpermute math, and the load-balancing aux
-loss are all exactly as they were in chapter 5. The only new code is the pair of
-collectives that wrap the layer — so this chapter is really about **one idea**:
-how to feed whole tokens to experts when the activation is sharded along the
-sequence.
+The router, the permute/unpermute math, and the load-balancing aux loss are all
+exactly as they were in chapter 5. Two things are new, and they are independent:
+
+1. the pair of collectives that wrap the layer, which is what lets MoE compose
+   with sequence parallelism ([Parts 1–5](#part-1--the-problem-moe-and-sequence-parallelism-disagree));
+2. a **grouped GEMM** expert implementation that computes the same function in
+   two kernels instead of a Python loop ([Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)).
 
 ---
 
@@ -216,7 +220,180 @@ activations stay bit-identical across the group too.
 
 ---
 
-## Part 6 — How to run
+## Part 6 — Grouped GEMM: the expert loop becomes two kernels
+
+Everything above is about *correctness*. This part is about *speed*, and it is
+motivated by a profile rather than by a deadlock.
+
+### The problem, from a trace
+
+Profile the SP + MoE run from [Part 7](#part-7--how-to-run) with
+`nsys profile -t cuda,nvtx,cublas` and the NVTX ranges in
+[`model/nvtx.py`](model/nvtx.py) spell out where a step goes. On 4×H100 with
+`tp=2`, 4 layers, 8 experts, batch 8, seq 256, a steady-state step looked like
+this:
+
+| Phase | CPU wall | GPU work | Kernels |
+| --- | --- | --- | --- |
+| `forward` | 28.1 ms | 4.6 ms | 757 |
+| `backward` | 34.5 ms | 5.8 ms | 941 |
+| `grad-sync` | 10.1 ms | 2.5 ms | 386 |
+| `optimizer` | 3.2 ms | 1.9 ms | 26 |
+| **step** | **77.6 ms** | **14.6 ms busy (19%)** | **2110** |
+
+The GPU was idle 81% of the time and the *median kernel ran for 3.1 µs* — less
+than it costs to launch one. The job was **launch-bound**, and the single
+biggest contributor was `Experts.forward`: 3.58 ms of CPU per layer to produce
+0.26 ms of GPU work.
+
+The give-away is in the NVTX labels, which carry each expert's token count:
+
+```
+expert 2 (   3 tokens)  ->  503 us of CPU
+expert 4 (1234 tokens)  ->  455 us of CPU
+```
+
+**An expert with 3 tokens cost more than an expert with 1234.** Across five
+steps the correlation between an expert's token count and its CPU time was only
++0.27. The cost was not the matmul — after TP sharding an average expert's `fc1`
+is a `(512×512) @ (512×512)` GEMM, a couple of microseconds of H100 — it was
+*per-invocation Python and dispatch overhead*, paid 8 times per layer no matter
+how little work each call did.
+
+### The fix
+
+`torch.nn.functional.grouped_mm` is a batched GEMM that shares the weight
+*shape* across groups but lets each group have a different number of rows. That
+is exactly the shape of the expert problem, so the whole bank becomes one call.
+
+[`GroupedExperts`](model/moe/experts.py) stores the same numbers as
+[`Experts`](model/moe/experts.py), only **stacked** along a leading expert
+dimension:
+
+| | `Experts` (loop) | `GroupedExperts` |
+| --- | --- | --- |
+| `fc1` weight | `num_experts` × `(ffn/tp, d_model)` | one `(E, ffn/tp, d_model)` |
+| `fc2` weight | `num_experts` × `(d_model, ffn/tp)` | one `(E, d_model, ffn/tp)` |
+| parameter tensors per layer | `4 × num_experts` = 32 | **4** |
+
+and the forward reduces to:
+
+```python
+# cumulative row counts = the group boundaries; stays on the device
+offs = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
+
+x = copy_to_tensor_model_parallel_region(permuted_tokens)   # 1 bwd all-reduce
+h = grouped_mm(x, self.fc1_weight.transpose(-2, -1), offs=offs)
+h = self.act(h + self.fc1_bias[row_expert])
+out = grouped_mm(h, self.fc2_weight.transpose(-2, -1), offs=offs)
+out = reduce_from_tensor_model_parallel_region(out)          # 1 fwd all-reduce
+out = out + self.fc2_bias[row_expert]
+```
+
+Because the dispatcher already hands over tokens **sorted by expert**, the
+cumulative counts *are* the group boundaries — no extra data movement is needed
+to set this up.
+
+Three separate wins fall out, and each is visible on a timeline:
+
+1. **Kernel count.** ~9 kernels per expert (72 per layer) become ~5 for the
+   whole bank.
+2. **Collectives.** Every `ExpertMLP.fc2` was a `RowParallelLinear` ending in
+   its own all-reduce, so the forward posted **8 collectives per layer**; the
+   bank now reduces **once**. The same collapse happens in backward, where
+   `fc1`'s `copy_to_tensor_model_parallel_region` all-reduces the input
+   gradient. And since 128 of the model's 180 parameter tensors were expert
+   weights, stacking them takes `grad-sync` from **202 all-reduces to ~106**
+   without touching `sync_gradients` at all.
+3. **No device→host sync.** The loop needed `tokens_per_expert.tolist()` to
+   slice the groups, which blocks the CPU until the router's kernels retire.
+   `offs` is computed and consumed on the device, so that stall is gone.
+
+### Four details that are easy to get wrong
+
+**The bias.** `grouped_mm` advertises a `bias` argument but rejects it
+(*"Bias tensor provided, but it is not supported yet"*). Our biases are also
+*per-expert*, which is not what that argument would mean anyway. So we gather one
+bias row per token, deriving each row's owning expert on-device with a
+`searchsorted` over `offs` — which is also correct for experts that received
+zero tokens.
+
+**Where `fc2`'s bias goes.** It is **replicated** across the TP group, so it
+must be added *after* the all-reduce, exactly as `RowParallelLinear` does.
+Adding it before would scale it by `tp`.
+
+**Autocast does not apply.** Unlike `F.linear`, `grouped_mm` is not registered
+with autocast and accepts only bfloat16 (on SM ≥ 80). It will not cast for us,
+so `GroupedExperts` resolves the autocast dtype itself and casts explicitly. On
+CPU, on pre-Ampere GPUs, under `--no-amp`, or on a torch without `grouped_mm`,
+it falls back to a per-expert loop over the same stacked weights and prints a
+one-line notice — the model still trains, it just gives up the win.
+
+**Compact inputs, not padded ones.** `grouped_mm` only writes rows below
+`offs[-1]`; anything past that is left uninitialized, in the output *and* in the
+input gradient it computes during backward. Here `offs[-1]` equals the row count
+exactly — the dispatcher emits `num_tokens × topk` rows and every one is
+routed — so the input is compact and there is no tail to worry about. A
+capacity-padded dispatcher (which is what expert parallelism will bring) would
+have to mask those rows before consuming them.
+
+### Checking it
+
+The swap is only a performance change if both paths compute the same function,
+so [`tools/check_grouped_experts.py`](tools/check_grouped_experts.py) builds
+both from one seed — the stacked weights come out bit-identical to the
+per-expert ones — and compares them against an **fp32 sequential reference**
+rather than against each other, since both fast paths run in bf16 and last-bit
+disagreement is expected. It also asserts a zero-token expert receives exactly
+zero weight gradient, and times the two.
+
+```bash
+python -m tools.check_grouped_experts                       # math only
+torchrun --standalone --nproc-per-node 2 \
+    -m tools.check_grouped_experts --tensor-model-parallel-size 2   # + collectives
+```
+
+On 4×H100 with `tp=2`, 8 experts, 4096 routed rows:
+
+```
+[ok] stacked weights are bit-identical to the per-expert weights
+tokens per expert: [0, 3, 808, 300, 996, 992, 351, 646]
+
+=== error vs the fp32 sequential reference (bf16 autocast) ===
+quantity                  sequential       grouped
+output                      4.46e-03      4.58e-03   [ok]
+d(input)                    4.79e-03      4.79e-03   [ok]
+d(fc1_weight)               6.88e-03      6.01e-03   [ok]
+
+zero-token expert 0 weight-grad max = 0.000e+00 [ok]
+
+  sequential loop :    3.70 ms
+  grouped GEMM    :    0.76 ms   (4.89x faster)
+```
+
+Grouped is no further from fp32 than sequential is, so this is a pure
+performance change. End to end on the [Part 7](#part-7--how-to-run) config, the
+two produce the same loss curve and the step gets **~1.8× faster**:
+
+| step | loss (sequential) | loss (grouped) |
+| --- | --- | --- |
+| 10 | 10.7715 | 10.7715 |
+| 20 | 10.0775 | 10.0773 |
+| 30 | 9.5377 | 9.5378 |
+| **throughput** | **74.5k tok/s** | **135.8k tok/s** |
+
+> **Note.** The stacked layout changes state-dict keys
+> (`experts.local_experts.3.fc1.weight` becomes a slice of `experts.fc1_weight`),
+> so checkpoints are not interchangeable between the two modes. It also means one
+> module now holds column-parallel, row-parallel, *and* replicated tensors at
+> once, which the startup consistency check in
+> [`train/distributed.py`](train/distributed.py) used to infer from the module
+> type — so the TP shards now carry a `tensor_model_parallel` marker and the
+> check honours it.
+
+---
+
+## Part 7 — How to run
 
 ```bash
 pip install -r requirements.txt
@@ -233,12 +410,21 @@ torchrun --standalone --nproc_per_node=4 -m train.train \
     --tensor-model-parallel-size 2 --sequence-parallel \
     --num-moe-experts 8 --moe-router-topk 2 --dropout 0.0 \
     --num-layers 4 --d-model 512 --num-heads 8 --d-ff 1024 \
-    --num-steps 500 --batch-size 8 --seq-len 256
+    --num-steps 500 --batch-size 8 --seq-len 256 \
+    --moe-grouped-gemm
 ```
 
-Everything from chapter 5 still works — drop `--sequence-parallel` for plain TP,
-add `--pipeline-model-parallel-size` for pipelines, omit `--num-moe-experts` for
-a dense model.
+Drop `--moe-grouped-gemm` to get the sequential per-expert loop back; the two
+train the same model, so it is a fair A/B for a profile. Everything from chapter
+5 still works too — drop `--sequence-parallel` for plain TP, add
+`--pipeline-model-parallel-size` for pipelines, omit `--num-moe-experts` for a
+dense model.
+
+The startup banner tells you which expert path is live:
+
+```
+MoE: 8 experts, top-2, every 1 layer(s), aux_loss_coeff=0.01, experts=grouped GEMM
+```
 
 **Key flags**
 
@@ -251,6 +437,7 @@ a dense model.
 | `--moe-router-score-function` | `softmax` or `sigmoid` | `softmax` |
 | `--moe-aux-loss-coeff` | load-balancing loss weight (`0` disables) | `1e-2` |
 | `--moe-layer-freq` | `1`=all layers MoE; `N`=every Nth | `1` |
+| `--moe-grouped-gemm` | run the expert bank as two grouped GEMMs instead of a Python loop ([Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)) | off |
 
 ### On the cluster
 
@@ -278,13 +465,16 @@ which is the point.
 This chapter (`MOE-GroupedGEMM-SP-EP`) layers three features onto chapter 5's
 MoE. They are being added one at a time:
 
-- **Sequence parallelism (SP)** — ✅ *this feature*. The all-gather dispatcher
-  above.
+- **Sequence parallelism (SP)** — ✅ *done*. The all-gather dispatcher in
+  [Parts 1–5](#part-2--the-fix-the-all-gather-dispatcher).
+- **Grouped GEMM** — ✅ *done*. The stacked-weight expert bank in
+  [Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels), behind
+  `--moe-grouped-gemm`.
 - **Expert parallelism (EP)** — shard the experts themselves across GPUs and
   exchange tokens with an All-to-All. This is the version that actually reduces
-  expert compute per rank (unlike the all-gather dispatcher, which replicates it).
-- **Grouped GEMM** — fuse the per-expert matmuls (currently a Python loop over
-  `ExpertMLP`s) into a single batched kernel.
+  expert compute per rank (unlike the all-gather dispatcher, which replicates
+  it). Note that EP's capacity-padded dispatch is where the `offs[-1]` masking
+  caveat in Part 6 starts to matter.
 
 Reference implementation: [Megatron-LM](https://github.com/NVIDIA/Megatron-LM)
 (`megatron/core/transformer/moe/{moe_layer,token_dispatcher,experts}.py`).

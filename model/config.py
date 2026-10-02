@@ -46,6 +46,9 @@ class TransformerConfig:
     moe_router_pre_softmax: bool = False
     moe_aux_loss_coeff: float = 1e-2
     moe_z_loss_coeff: float | None = None
+    # Run the whole expert bank as two grouped GEMMs instead of a Python loop
+    # over per-expert MLPs. Same math, far fewer kernel launches.
+    moe_grouped_gemm: bool = False
     # 1 -> every layer is MoE; N -> every Nth layer is MoE (the rest stay dense).
     moe_layer_freq: int = 1
 

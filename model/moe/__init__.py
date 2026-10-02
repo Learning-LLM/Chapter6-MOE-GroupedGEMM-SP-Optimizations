@@ -5,7 +5,7 @@ each token to only its top-k experts, so model capacity grows without growing
 per-token FLOPs.
 """
 
-from .experts import Experts, ExpertMLP
+from .experts import Experts, ExpertMLP, GroupedExperts, build_experts
 from .moe_layer import MoELayer
 from .moe_utils import (
     MoEAuxLossAutoScaler,
@@ -17,9 +17,11 @@ from .token_dispatcher import MoETokenDispatcher
 __all__ = [
     "Experts",
     "ExpertMLP",
+    "GroupedExperts",
     "MoEAuxLossAutoScaler",
     "MoELayer",
     "MoETokenDispatcher",
     "TopKRouter",
+    "build_experts",
     "collect_aux_losses_for_logging",
 ]

@@ -48,7 +48,7 @@ class MoETokenDispatcher:
         self._routing_map = routing_map
         self._probs = probs
 
-        num_out_tokens = routing_map.sum().item()
+        num_out_tokens = hidden_states.shape[0] * self.topk
         tokens_per_expert = routing_map.sum(dim=0)
         permuted_tokens, sorted_indices = permute(
             hidden_states, routing_map, num_out_tokens=num_out_tokens
