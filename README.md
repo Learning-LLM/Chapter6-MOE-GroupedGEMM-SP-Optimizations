@@ -309,6 +309,93 @@ Three separate wins fall out, and each is visible on a timeline:
    slice the groups, which blocks the CPU until the router's kernels retire.
    `offs` is computed and consumed on the device, so that stall is gone.
 
+### A worked example: one forward pass through the bank
+
+Carry [Part 3](#part-3--a-forward-pass-in-shapes)'s example forward — `tp = 2`,
+four tokens, `E = 3` experts, top-`k = 2` — but widen `d_model` to 8 with
+`--moe-ffn-hidden-size 16`, so `ffn/tp = 8`. Those widths are not arbitrary:
+`grouped_mm` wants 16-byte-aligned strides on the last two dims of both operands,
+which for a 2-byte dtype means `d_model` and `ffn/tp` must be multiples of 8.
+`_grouped_mm_dtype` checks exactly this and falls back to the loop when it fails.
+
+Say the router picked these experts:
+
+```
+routing_map        e0  e1  e2            t0 -> experts 0, 2
+    t0         [    1   0   1   ]        t1 -> experts 0, 1
+    t1         [    1   1   0   ]        t2 -> experts 1, 2
+    t2         [    0   1   1   ]        t3 -> experts 0, 1
+    t3         [    1   1   0   ]
+               ------------------
+tokens_per_expert   3   3   2            sum = num_tokens x topk = 8
+```
+
+**What the dispatcher hands over.** `permute` transposes the map to expert-major
+order and does a *stable* descending argsort of the flattened mask, which lists
+every selected `(expert, token)` slot grouped by expert:
+
+```
+permuted row:    0    1    2  |   3    4    5  |   6    7
+source token:   t0   t1   t3  |  t1   t2   t3  |  t0   t2
+owning expert:  └──── e0 ────┘  └──── e1 ────┘  └── e2 ──┘
+```
+
+`permuted_tokens` is `(8, 8)`. Rows are **duplicated**, not split — `t1` appears
+at row 1 and again at row 3, once per expert that selected it — and `combine`
+sums those two results later, weighted by the router probabilities.
+
+**Counts become group boundaries.** `offs = cumsum([3, 3, 2]) = [3, 6, 8]`, read
+as "expert 0's rows end at 3, expert 1's at 6, expert 2's at 8". The inverse
+question — *which expert owns row `i`?* — is answered by
+`searchsorted(offs, arange(8), right=True)`, which counts how many offsets are
+`≤ i`:
+
+```
+row i:         0  1  2  3  4  5  6  7
+row_expert:    0  0  0  1  1  1  2  2
+```
+
+`right=True` is what makes **empty experts** work. With counts `[3, 0, 5]` the
+offsets are `[3, 3, 8]`, so row 3 sees two offsets `≤ 3` and maps to expert 2,
+correctly skipping the expert that got nothing; a left-search would have handed
+it to the empty expert 1. Both of these are device-side tensor ops, which is the
+third win above.
+
+**The two grouped GEMMs.** `fc1_weight` is `(E, ffn/tp, d_model) = (3, 8, 8)`,
+stored `nn.Linear`-style, and the `.transpose(-2, -1)` presents it as
+`(E, K, N)`, which is the layout `grouped_mm` wants. The call then computes, in
+one kernel:
+
+```
+h[0:3] = x[0:3] @ fc1_weight[0].T      # expert 0, 3 rows
+h[3:6] = x[3:6] @ fc1_weight[1].T      # expert 1, 3 rows
+h[6:8] = x[6:8] @ fc1_weight[2].T      # expert 2, 2 rows
+```
+
+The mental model is a **block-diagonal matmul that never materializes the
+block-diagonal matrix** — logically `blockdiag(x₀, x₁, x₂) @ stack(W₀ᵀ, W₁ᵀ, W₂ᵀ)`,
+but the kernel just consults `offs` to pick which weight tile to load for a given
+range of output rows. This is also why `torch.bmm` cannot do the job: `bmm`
+requires every batch element to have the *same* row count, whereas here the
+counts are jagged and change every step with the routing. The only thing shared
+across experts is `K` and `N`.
+
+The per-expert bias is then gathered one row per token, `fc1_bias[row_expert]`
+expanding `(3, 8)` into `(8, 8)` as `[b₀, b₀, b₀, b₁, b₁, b₁, b₂, b₂]`, which is
+exactly what `F.linear`'s bias would have added. GELU is elementwise, so it needs
+no offsets at all. `fc2` then reuses the *same* `offs` — row `i` still belongs to
+the same expert — and brings the rows back to `d_model` width.
+
+**Finishing.** `fc2`'s output is a **partial sum**: the contraction dimension is
+`ffn`, which is TP-sharded, so this rank only summed over its own 8 of the 16
+columns. One all-reduce completes it for the whole bank, where the loop posted
+one per expert. Only then is `fc2_bias[row_expert]` added, for the reason in the
+next section.
+
+The `(8, 8)` result goes back to `combine`, which weights each row by its router
+probability and scatter-adds it to its source token, so `t1` ends up with
+`p₁,₀ · row₁ + p₁,₁ · row₃` and the layer returns `(4, 8)`.
+
 ### Four details that are easy to get wrong
 
 **The bias.** `grouped_mm` advertises a `bias` argument but rejects it
