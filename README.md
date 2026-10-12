@@ -17,19 +17,21 @@
 
 ## Optimizations
 
-A companion report profiles this code and makes it faster. It is a
+Two companion reports profile this code and make it faster. Each one is a
 self-contained investigation — what was measured, what the measurement got
 wrong, and what fixed it.
 
 | | report | what it found | result |
 | --- | --- | --- | --- |
 | 1 | [**SegmentBroadcast**](optimization1-SegmentBroadcast.md) | `--moe-grouped-gemm` was a **1.7x regression**, not a win: the per-expert bias gather's autograd-derived backward (`indexing_backward_kernel`) was taking 114 ms a step, 55% of all GPU time. Telling autograd the index is sorted turns it into a segment sum. | 283k → **586k tok/s** |
+| 2 | [**A Triton kernel for the segment sum**](optimization2-TritonKernelSegmentBroadcast.md) | `torch.segment_reduce` was still **96x off the memory-bandwidth floor**, because it parallelises over the 4096 output elements rather than the 65536 rows. Two Triton kernels parallelise over rows instead. Doubles as a from-scratch Triton tutorial. | 573k → **701k tok/s** |
 
-It is a pure performance change: loss curves agree to four decimal places. It
-also makes three methodological points worth more than the speedup — an NVTX
-range measures CPU time and will flatter any change that reduces kernel
-launches; rising GPU utilisation is a ratio and is not evidence of a speedup;
-and when autograd derives a backward, it derives a general one.
+Both are pure performance changes: loss curves agree to four decimal places
+across every variant. Between them they also make three methodological points
+worth more than the speedups — an NVTX range measures CPU time and will flatter
+any change that reduces kernel launches; rising GPU utilisation is a ratio and
+is not evidence of a speedup; and when autograd derives a backward, it derives a
+general one.
 
 ---
 
@@ -446,24 +448,30 @@ linear pass, no sort, no atomic contention. A three-line
 @staticmethod
 def backward(ctx, grad_out):
     row_expert, offs = ctx.saved_tensors
-    bounds = torch.cat([offs.new_zeros(1), offs]).to(torch.int64)
-    summed = torch.segment_reduce(grad_out.contiguous().float(), "sum",
-                                  offsets=bounds, axis=0, initial=0, unsafe=True)
-    return summed.to(grad_out.dtype), None, None
+    summed = segment_sum(grad_out, row_expert, offs, ctx.num_experts,
+                         backend=ctx.backend)
+    return summed.to(grad_out.dtype), None, None, None
 ```
 
 7.7x faster at 65536 rows, and the gap widens with batch size because
-`indexing_backward`'s cost tracks the duplicate count. Three details in those
-four lines matter: `offs` holds cumulative *ends*, so the boundaries need a
-leading zero; `initial=0` is what makes an expert with no tokens produce a zero
-gradient instead of an empty reduction; and `unsafe=True` skips a bounds check
-that would otherwise copy the offsets to the host once per call, undoing the
-win. Accumulating in fp32 is a free bonus — summing thousands of bf16 values in
-bf16 had left the bias gradient ~19% off a float64 reference, and this lands
-within 0.3%.
+`indexing_backward`'s cost tracks the duplicate count. Accumulating in fp32 is a
+free bonus — summing thousands of bf16 values in bf16 had left the bias gradient
+~19% off a float64 reference, and this lands within 0.3%.
 
 The general lesson: a cheap forward can hide an expensive backward, and the
 NVTX range will not show it, because the launch is cheap either way.
+
+**Which segment sum.** [`model/moe/segment_sum.py`](model/moe/segment_sum.py)
+holds three, chosen with `--moe-segment-sum-backend`. `torch` is
+`torch.segment_reduce`; it parallelises over *output* elements, of which there
+are only `num_experts * d_model`, so it streams at a flat 35 GB/s on hardware
+that can do 3350. The two Triton kernels parallelise over rows instead and run
+~39x faster — end to end, 573k → 701k tok/s. The default is `triton_split`,
+which is bitwise reproducible where `triton_atomic` is marginally quicker but
+not; both fall back to `torch` on CPU, on a build without Triton, or anywhere
+the grouped GEMM itself falls back.
+[Optimization 2](optimization2-TritonKernelSegmentBroadcast.md) derives both
+kernels from scratch.
 
 **Where `fc2`'s bias goes.** It is **replicated** across the TP group, so it
 must be added *after* the all-reduce, exactly as `RowParallelLinear` does.
@@ -595,6 +603,8 @@ MoE: 8 experts, top-2, every 1 layer(s), aux_loss_coeff=0.01, experts=grouped GE
 | `--moe-aux-loss-coeff` | load-balancing loss weight (`0` disables) | `1e-2` |
 | `--moe-layer-freq` | `1`=all layers MoE; `N`=every Nth | `1` |
 | `--moe-grouped-gemm` | run the expert bank as two grouped GEMMs instead of a Python loop ([Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)) | off |
+| `--moe-segment-sum-backend` | `torch`, `triton_split` or `triton_atomic` for the per-expert bias gradient ([Optimization 2](optimization2-TritonKernelSegmentBroadcast.md)) | `triton_split` |
+
 ### On the cluster
 
 Use the [`cog`](cli-guide.md) CLI to run on Slurm. These nodes have 4 GPUs each,

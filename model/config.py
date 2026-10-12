@@ -12,6 +12,11 @@ from dataclasses import dataclass
 
 from . import parallel_state as mpu
 
+# Kept here rather than imported from model.moe.segment_sum: model.moe's
+# __init__ pulls in experts, which imports this module, so reaching the other
+# way would close an import cycle.
+SEGMENT_SUM_BACKENDS = ("torch", "triton_split", "triton_atomic")
+
 
 def padded_vocab_size(vocab_size: int, tensor_model_parallel_size: int) -> int:
     """Round vocab up so column-parallel lm_head shards evenly across TP ranks."""
@@ -49,6 +54,12 @@ class TransformerConfig:
     # Run the whole expert bank as two grouped GEMMs instead of a Python loop
     # over per-expert MLPs. Same math, far fewer kernel launches.
     moe_grouped_gemm: bool = False
+    # Which sorted-segment sum backs the per-expert bias gradient. The default
+    # is the Triton kernel in model/moe/segment_sum.py that keeps a fixed
+    # reduction order (~37x faster than "torch", and bitwise reproducible,
+    # unlike "triton_atomic"); it falls back to "torch" wherever Triton cannot
+    # run. Only consulted when moe_grouped_gemm is on.
+    moe_segment_sum_backend: str = "triton_split"
     # 1 -> every layer is MoE; N -> every Nth layer is MoE (the rest stay dense).
     moe_layer_freq: int = 1
 
@@ -111,6 +122,11 @@ class TransformerConfig:
                 )
             if self.moe_layer_freq < 1:
                 raise ValueError("moe_layer_freq must be >= 1")
+            if self.moe_segment_sum_backend not in SEGMENT_SUM_BACKENDS:
+                raise ValueError(
+                    f"moe_segment_sum_backend ({self.moe_segment_sum_backend!r}) "
+                    f"must be one of {SEGMENT_SUM_BACKENDS}"
+                )
 
     @property
     def d_head(self) -> int:

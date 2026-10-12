@@ -37,6 +37,7 @@ from ..mappings import (
 )
 from ..nvtx import nvtx_range
 from ..tp_layers import ColumnParallelLinear, RowParallelLinear
+from .segment_sum import segment_sum
 
 # ``F.grouped_mm`` is the public spelling (torch >= 2.14); ``torch._grouped_mm``
 # is the underlying op and exists a little further back. Either is fine.
@@ -46,12 +47,6 @@ _grouped_mm = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", No
 # operands, which for a 2-byte dtype means the matrix dims must be multiples
 # of 8. See ``check_valid_strides`` in torch's grouped-mm meta function.
 _GROUPED_MM_ALIGNMENT = 8
-
-# ``torch.segment_reduce`` is the public spelling; the underscored op exists
-# further back. Either gives us a sorted-segment sum in one pass.
-_segment_reduce = getattr(torch, "segment_reduce", None) or getattr(
-    torch, "_segment_reduce", None
-)
 
 
 class _SegmentBroadcast(torch.autograd.Function):
@@ -70,37 +65,29 @@ class _SegmentBroadcast(torch.autograd.Function):
     linear pass, no sort, no atomic contention — which measured 7.7x faster at
     65536 rows and widens further with batch size.
 
-    Accumulating in fp32 fixes a second, quieter problem. Summing thousands of
+    Which segment sum runs is :mod:`model.moe.segment_sum`'s business; the
+    ``torch`` backend is ``torch.segment_reduce`` and the Triton backends are
+    another ~37x on top of it (see
+    ``optimization2-TritonKernelSegmentBroadcast.md``). The accumulation is fp32
+    in all of them, which fixes a second, quieter problem: summing thousands of
     bf16 values in bf16 left the bias gradient ~19% away from a float64
-    reference; in fp32 it lands within 0.3%.
+    reference, where fp32 lands within 0.3%.
     """
 
     @staticmethod
-    def forward(ctx, bias, row_expert, offs):
+    def forward(ctx, bias, row_expert, offs, backend):
         ctx.save_for_backward(row_expert, offs)
         ctx.num_experts = bias.shape[0]
+        ctx.backend = backend
         return bias.index_select(0, row_expert)
 
     @staticmethod
     def backward(ctx, grad_out):
         row_expert, offs = ctx.saved_tensors
-        grad = grad_out.contiguous().float()
-        if _segment_reduce is not None:
-            # segment_reduce wants num_experts+1 boundaries starting at zero,
-            # while offs holds cumulative *ends*. initial=0 is what makes an
-            # expert that received no tokens yield a zero gradient rather than
-            # an empty reduction. unsafe=True skips the bounds check, which
-            # would otherwise copy the offsets to the host once per call.
-            bounds = torch.cat([offs.new_zeros(1), offs]).to(torch.int64)
-            summed = _segment_reduce(
-                grad, "sum", offsets=bounds, axis=0, initial=0, unsafe=True
-            )
-        else:
-            # Same reduction by atomics: slower, but keeps the fp32 accumulation
-            # and works wherever segment_reduce does not.
-            summed = grad.new_zeros(ctx.num_experts, grad.shape[-1])
-            summed.index_add_(0, row_expert, grad)
-        return summed.to(grad_out.dtype), None, None
+        summed = segment_sum(
+            grad_out, row_expert, offs, ctx.num_experts, backend=ctx.backend
+        )
+        return summed.to(grad_out.dtype), None, None, None
 
 
 class ExpertMLP(nn.Module):
@@ -207,6 +194,7 @@ class GroupedExperts(nn.Module):
         ffn = config.moe_ffn_hidden_size
         self.ffn_per_partition = ffn // mpu.get_tensor_model_parallel_world_size()
         self.act = nn.GELU()
+        self.segment_sum_backend = config.moe_segment_sum_backend
 
         # Build the weights by instantiating the very layers :class:`Experts`
         # would have used and stacking their initialized tensors. This keeps the
@@ -321,7 +309,9 @@ class GroupedExperts(nn.Module):
                 self.fc1_weight.to(dtype).transpose(-2, -1),
                 offs=offs,
             )
-            h = h + _SegmentBroadcast.apply(self.fc1_bias.to(dtype), row_expert, offs)
+            h = h + _SegmentBroadcast.apply(
+                self.fc1_bias.to(dtype), row_expert, offs, self.segment_sum_backend
+            )
         with nvtx_range("activation"):
             h = self.act(h)
         with nvtx_range("grouped fc2"):
@@ -348,7 +338,7 @@ class GroupedExperts(nn.Module):
         # the same precision RowParallelLinear's `out + self.bias` would use.
         out = out.type_as(like)
         return out + _SegmentBroadcast.apply(
-            self.fc2_bias.to(out.dtype), row_expert, offs
+            self.fc2_bias.to(out.dtype), row_expert, offs, self.segment_sum_backend
         )
 
     def _forward_reference(

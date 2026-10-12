@@ -609,3 +609,10 @@ the only thing that was wrong.
 15.10 ms, and `grad-sync` still posts 94 latency-bound collectives per step that
 do not shrink with batch size. Both are larger than the 2.43 ms the expert math
 actually costs.
+
+> Picked up in
+> [**Optimization 2 — a Triton kernel for the segment sum**](optimization2-TritonKernelSegmentBroadcast.md):
+> `segment_reduce` turned out to be 96x off the memory-bandwidth floor because
+> it parallelises over the 4096 output elements rather than the 65536 rows. Two
+> Triton kernels took it from 14.82 ms a step to 0.32 ms, and the step from
+> 110 ms to 95 ms.

@@ -25,7 +25,7 @@ os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
 
 import torch
 
-from model.config import TransformerConfig
+from model.config import SEGMENT_SUM_BACKENDS, TransformerConfig
 from model.nvtx import set_nvtx_enabled
 from model.random import model_parallel_manual_seed
 from model.transformer import Transformer
@@ -136,6 +136,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run the expert bank as two grouped GEMMs instead of a Python "
         "loop over per-expert MLPs (same math, far fewer kernel launches).",
+    )
+    parser.add_argument(
+        "--moe-segment-sum-backend",
+        choices=SEGMENT_SUM_BACKENDS,
+        default="triton_split",
+        help="Which sorted-segment sum computes the per-expert bias gradient "
+        "under --moe-grouped-gemm. The Triton kernels are ~37x faster than "
+        "'torch' (torch.segment_reduce) and fall back to it wherever Triton "
+        "cannot run; 'triton_split' is the one that stays bitwise "
+        "reproducible.",
     )
 
     parser.add_argument("--num-steps", type=int, default=1000)
@@ -292,13 +302,19 @@ def main() -> None:
             moe_z_loss_coeff=args.moe_z_loss_coeff,
             moe_layer_freq=args.moe_layer_freq,
             moe_grouped_gemm=args.moe_grouped_gemm,
+            moe_segment_sum_backend=args.moe_segment_sum_backend,
         )
         if is_main_process() and args.num_moe_experts is not None:
             print(
                 f"MoE: {args.num_moe_experts} experts, top-{args.moe_router_topk}, "
                 f"every {args.moe_layer_freq} layer(s), "
                 f"aux_loss_coeff={args.moe_aux_loss_coeff}, "
-                f"experts={'grouped GEMM' if args.moe_grouped_gemm else 'sequential loop'}",
+                f"experts={'grouped GEMM' if args.moe_grouped_gemm else 'sequential loop'}"
+                + (
+                    f", segment_sum={args.moe_segment_sum_backend}"
+                    if args.moe_grouped_gemm
+                    else ""
+                ),
                 flush=True,
             )
         if is_main_process() and config.vocab_size != dataset.vocab_size:
