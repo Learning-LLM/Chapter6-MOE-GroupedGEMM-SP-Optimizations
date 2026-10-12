@@ -47,6 +47,61 @@ _grouped_mm = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", No
 # of 8. See ``check_valid_strides`` in torch's grouped-mm meta function.
 _GROUPED_MM_ALIGNMENT = 8
 
+# ``torch.segment_reduce`` is the public spelling; the underscored op exists
+# further back. Either gives us a sorted-segment sum in one pass.
+_segment_reduce = getattr(torch, "segment_reduce", None) or getattr(
+    torch, "_segment_reduce", None
+)
+
+
+class _SegmentBroadcast(torch.autograd.Function):
+    """``bias[row_expert]`` where ``row_expert`` is known to be non-decreasing.
+
+    The dispatcher hands over tokens already sorted by expert, so each expert
+    owns one contiguous run of rows and ``offs`` holds the run boundaries.
+    Autograd cannot know that. From a plain gather it infers a general
+    accumulating scatter and picks ``indexing_backward_kernel``, which sorts the
+    indices before reducing. With ``num_rows / num_experts`` duplicates landing
+    on every slot that is brutally slow: in a batch-128 profile it ran 8 times a
+    step for 114 ms, more than half the step's GPU time and more than grouped
+    GEMM had saved in the first place.
+
+    Knowing the index is sorted turns the backward into a segment sum — one
+    linear pass, no sort, no atomic contention — which measured 7.7x faster at
+    65536 rows and widens further with batch size.
+
+    Accumulating in fp32 fixes a second, quieter problem. Summing thousands of
+    bf16 values in bf16 left the bias gradient ~19% away from a float64
+    reference; in fp32 it lands within 0.3%.
+    """
+
+    @staticmethod
+    def forward(ctx, bias, row_expert, offs):
+        ctx.save_for_backward(row_expert, offs)
+        ctx.num_experts = bias.shape[0]
+        return bias.index_select(0, row_expert)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        row_expert, offs = ctx.saved_tensors
+        grad = grad_out.contiguous().float()
+        if _segment_reduce is not None:
+            # segment_reduce wants num_experts+1 boundaries starting at zero,
+            # while offs holds cumulative *ends*. initial=0 is what makes an
+            # expert that received no tokens yield a zero gradient rather than
+            # an empty reduction. unsafe=True skips the bounds check, which
+            # would otherwise copy the offsets to the host once per call.
+            bounds = torch.cat([offs.new_zeros(1), offs]).to(torch.int64)
+            summed = _segment_reduce(
+                grad, "sum", offsets=bounds, axis=0, initial=0, unsafe=True
+            )
+        else:
+            # Same reduction by atomics: slower, but keeps the fp32 accumulation
+            # and works wherever segment_reduce does not.
+            summed = grad.new_zeros(ctx.num_experts, grad.shape[-1])
+            summed.index_add_(0, row_expert, grad)
+        return summed.to(grad_out.dtype), None, None
+
 
 class ExpertMLP(nn.Module):
     """A single expert: a 2-layer MLP sharded across the tensor-parallel group."""
@@ -218,6 +273,9 @@ class GroupedExperts(nn.Module):
         per-expert, so we add them by gathering one bias row per token. A
         ``searchsorted`` over the cumulative offsets does that without ever
         moving the counts to the host.
+
+        The gather itself is cheap; its *backward* is not, unless autograd is
+        told the index is sorted — see :class:`_SegmentBroadcast`.
         """
         rows = torch.arange(num_rows, device=offs.device, dtype=offs.dtype)
         # right=True: row i belongs to the first expert whose end offset exceeds
@@ -251,7 +309,7 @@ class GroupedExperts(nn.Module):
 
         dtype = self._grouped_mm_dtype(x)
         if dtype is None:
-            return self._forward_reference(x, tokens_per_expert, row_expert)
+            return self._forward_reference(x, tokens_per_expert, row_expert, offs)
 
         with nvtx_range("grouped fc1"):
             # Weights are stored (E, N, K) like nn.Linear; grouped_mm wants
@@ -263,17 +321,21 @@ class GroupedExperts(nn.Module):
                 self.fc1_weight.to(dtype).transpose(-2, -1),
                 offs=offs,
             )
-            h = h + self.fc1_bias.to(dtype)[row_expert]
+            h = h + _SegmentBroadcast.apply(self.fc1_bias.to(dtype), row_expert, offs)
         with nvtx_range("activation"):
             h = self.act(h)
         with nvtx_range("grouped fc2"):
             out = _grouped_mm(
                 h, self.fc2_weight.to(dtype).transpose(-2, -1), offs=offs
             )
-        return self._finish(out, row_expert, permuted_tokens)
+        return self._finish(out, row_expert, offs, permuted_tokens)
 
     def _finish(
-        self, out: torch.Tensor, row_expert: torch.Tensor, like: torch.Tensor
+        self,
+        out: torch.Tensor,
+        row_expert: torch.Tensor,
+        offs: torch.Tensor,
+        like: torch.Tensor,
     ) -> torch.Tensor:
         """Reduce fc2's partial sums across TP, then add the replicated bias."""
         with nvtx_range("expert all-reduce"):
@@ -285,13 +347,16 @@ class GroupedExperts(nn.Module):
         # would scale it by the TP world size. Widen first so the add happens in
         # the same precision RowParallelLinear's `out + self.bias` would use.
         out = out.type_as(like)
-        return out + self.fc2_bias.to(out.dtype)[row_expert]
+        return out + _SegmentBroadcast.apply(
+            self.fc2_bias.to(out.dtype), row_expert, offs
+        )
 
     def _forward_reference(
         self,
         x: torch.Tensor,
         tokens_per_expert: torch.Tensor,
         row_expert: torch.Tensor,
+        offs: torch.Tensor,
     ) -> torch.Tensor:
         """Loop-over-experts equivalent, for CPU / non-bf16 / pre-SM80 runs.
 
@@ -316,7 +381,7 @@ class GroupedExperts(nn.Module):
             outputs.append(F.linear(h, self.fc2_weight[i], None))
             offset += count
         out = torch.cat(outputs, dim=0)
-        return self._finish(out, row_expert, x)
+        return self._finish(out, row_expert, offs, x)
 
 
 def build_experts(config: TransformerConfig) -> nn.Module:

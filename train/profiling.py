@@ -27,19 +27,31 @@ Two details that decide whether the window is honest:
   around the same steps. Ranks not selected by ``--profile-ranks`` still take
   part in the barrier — skipping it would deadlock the group.
 
-Under ``torchrun`` every rank is a child of the profiled launcher, and each keeps
-its own capture range. A rank that never calls ``start()`` contributes nothing to
-the report, which is what makes ``--profile-ranks 0`` a clean way to cut a
-4-rank report down to one — useful because a launch-bound step looks identical on
-every rank.
+Under ``torchrun`` every rank is a child of the profiled launcher, but the
+capture range is **session-wide, not per-process**: the first
+``cudaProfilerStart`` from any child turns collection on for all of them. So
+``--profile-ranks 0`` does not cut a 4-rank report down to one — every rank
+still shows up. What it does is decide *when* the window opens, which is why the
+ranks have to be lined up around it. Without the barrier that follows
+``start()``, the other ranks push their first ``train-step`` marker a few
+microseconds before collection is live and that push is simply never recorded:
+their timeline comes out shifted by one step, with a truncated range at the far
+end carrying raw instead of session-relative timestamps. The report then looks
+like the ranks disagree about how long a step takes when they do not.
 """
 
 from __future__ import annotations
+
+import time
 
 import torch
 import torch.distributed as dist
 
 from .distributed import get_rank, is_distributed
+
+# How long the toggling rank waits for nsys to actually flip collection in
+# every process before letting the group move on.
+_TOGGLE_SETTLE_S = 0.1
 
 
 class CaptureRange:
@@ -95,6 +107,14 @@ class CaptureRange:
     def _quiesce(self) -> None:
         """Drain the GPU and line the ranks up, so the window edge is sharp."""
         torch.cuda.synchronize()
+        self._align()
+
+    def _align(self) -> None:
+        """Hold every rank until the window has actually opened (or closed).
+
+        Collection is session-wide but only one rank toggles it, so the others
+        must not run ahead of the toggle — see the module docstring.
+        """
         if is_distributed() and dist.is_initialized():
             dist.barrier()
 
@@ -113,6 +133,12 @@ class CaptureRange:
                 f"(through step {self.last_step})",
                 flush=True,
             )
+            # nsys flips collection on per-process and not instantly, so the
+            # barrier below is necessary but not sufficient: without this pause
+            # a rank or two still get their first `train-step` push dropped and
+            # come out shifted a step. Profiling runs can afford 100 ms.
+            time.sleep(_TOGGLE_SETTLE_S)
+        self._align()
 
     def step_end(self, step: int) -> None:
         """Call after step ``step`` (0-based) finishes, before any logging."""
@@ -126,6 +152,7 @@ class CaptureRange:
                 f"[rank {get_rank()}] nsys capture stopped after step {self.last_step}",
                 flush=True,
             )
+        self._align()
 
     def close(self) -> None:
         """Close the window if the run ended inside it (num_steps < last_step)."""

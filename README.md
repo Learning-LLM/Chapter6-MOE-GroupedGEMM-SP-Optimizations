@@ -10,7 +10,26 @@
 - [Part 5 — Why it does not deadlock](#part-5--why-it-does-not-deadlock)
 - [Part 6 — Grouped GEMM: the expert loop becomes two kernels](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)
 - [Part 7 — How to run](#part-7--how-to-run)
+- [Optimizations](#optimizations)
 - [Roadmap for this chapter](#roadmap-for-this-chapter)
+
+---
+
+## Optimizations
+
+A companion report profiles this code and makes it faster. It is a
+self-contained investigation — what was measured, what the measurement got
+wrong, and what fixed it.
+
+| | report | what it found | result |
+| --- | --- | --- | --- |
+| 1 | [**SegmentBroadcast**](optimization1-SegmentBroadcast.md) | `--moe-grouped-gemm` was a **1.7x regression**, not a win: the per-expert bias gather's autograd-derived backward (`indexing_backward_kernel`) was taking 114 ms a step, 55% of all GPU time. Telling autograd the index is sorted turns it into a segment sum. | 283k → **586k tok/s** |
+
+It is a pure performance change: loss curves agree to four decimal places. It
+also makes three methodological points worth more than the speedup — an NVTX
+range measures CPU time and will flatter any change that reduces kernel
+launches; rising GPU utilisation is a ratio and is not evidence of a speedup;
+and when autograd derives a backward, it derives a general one.
 
 ---
 
@@ -284,10 +303,10 @@ offs = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
 
 x = copy_to_tensor_model_parallel_region(permuted_tokens)   # 1 bwd all-reduce
 h = grouped_mm(x, self.fc1_weight.transpose(-2, -1), offs=offs)
-h = self.act(h + self.fc1_bias[row_expert])
+h = self.act(h + broadcast_bias(self.fc1_bias, row_expert, offs))
 out = grouped_mm(h, self.fc2_weight.transpose(-2, -1), offs=offs)
 out = reduce_from_tensor_model_parallel_region(out)          # 1 fwd all-reduce
-out = out + self.fc2_bias[row_expert]
+out = out + broadcast_bias(self.fc2_bias, row_expert, offs)
 ```
 
 Because the dispatcher already hands over tokens **sorted by expert**, the
@@ -380,23 +399,25 @@ requires every batch element to have the *same* row count, whereas here the
 counts are jagged and change every step with the routing. The only thing shared
 across experts is `K` and `N`.
 
-The per-expert bias is then gathered one row per token, `fc1_bias[row_expert]`
-expanding `(3, 8)` into `(8, 8)` as `[b₀, b₀, b₀, b₁, b₁, b₁, b₂, b₂]`, which is
-exactly what `F.linear`'s bias would have added. GELU is elementwise, so it needs
-no offsets at all. `fc2` then reuses the *same* `offs` — row `i` still belongs to
+The per-expert bias is then gathered one row per token, expanding `(3, 8)` into
+`(8, 8)` as `[b₀, b₀, b₀, b₁, b₁, b₁, b₂, b₂]`, which is exactly what
+`F.linear`'s bias would have added. (`broadcast_bias` is a thin autograd wrapper
+around that gather; the forward is just `bias[row_expert]` and the interesting
+part is its backward — see the next section.) GELU is elementwise, so it needs no
+offsets at all. `fc2` then reuses the *same* `offs` — row `i` still belongs to
 the same expert — and brings the rows back to `d_model` width.
 
 **Finishing.** `fc2`'s output is a **partial sum**: the contraction dimension is
 `ffn`, which is TP-sharded, so this rank only summed over its own 8 of the 16
 columns. One all-reduce completes it for the whole bank, where the loop posted
-one per expert. Only then is `fc2_bias[row_expert]` added, for the reason in the
+one per expert. Only then is `fc2`'s bias broadcast in, for the reason in the
 next section.
 
 The `(8, 8)` result goes back to `combine`, which weights each row by its router
 probability and scatter-adds it to its source token, so `t1` ends up with
 `p₁,₀ · row₁ + p₁,₁ · row₃` and the layer returns `(4, 8)`.
 
-### Four details that are easy to get wrong
+### Five details that are easy to get wrong
 
 **The bias.** `grouped_mm` advertises a `bias` argument but rejects it
 (*"Bias tensor provided, but it is not supported yet"*). Our biases are also
@@ -404,6 +425,45 @@ probability and scatter-adds it to its source token, so `t1` ends up with
 bias row per token, deriving each row's owning expert on-device with a
 `searchsorted` over `offs` — which is also correct for experts that received
 zero tokens.
+
+**The bias gather's *backward*.** This one cost more than everything grouped
+GEMM saved, and it is worth dwelling on because nothing about the forward hints
+at it. `bias[row_expert]` is a plain gather, and autograd infers the obvious
+reverse: an accumulating scatter. It picks `indexing_backward_kernel`, which
+sorts the indices before reducing — a sensible choice for an arbitrary index,
+and a terrible one here, where `num_rows / num_experts` ≈ 8192 rows all land on
+the same slot. A batch-128 profile showed it running 8 times per step for
+**114 ms, 55% of the step's entire GPU time**, which made `--moe-grouped-gemm`
+*slower* end-to-end (283k tok/s) than the Python loop it replaced (476k tok/s).
+
+But `row_expert` is not arbitrary: the dispatcher sorted the tokens by expert,
+so it is **non-decreasing** and the run boundaries are already sitting in `offs`.
+That makes the forward a segment broadcast and the backward a segment sum — one
+linear pass, no sort, no atomic contention. A three-line
+`torch.autograd.Function` ([`_SegmentBroadcast`](model/moe/experts.py)) says so:
+
+```python
+@staticmethod
+def backward(ctx, grad_out):
+    row_expert, offs = ctx.saved_tensors
+    bounds = torch.cat([offs.new_zeros(1), offs]).to(torch.int64)
+    summed = torch.segment_reduce(grad_out.contiguous().float(), "sum",
+                                  offsets=bounds, axis=0, initial=0, unsafe=True)
+    return summed.to(grad_out.dtype), None, None
+```
+
+7.7x faster at 65536 rows, and the gap widens with batch size because
+`indexing_backward`'s cost tracks the duplicate count. Three details in those
+four lines matter: `offs` holds cumulative *ends*, so the boundaries need a
+leading zero; `initial=0` is what makes an expert with no tokens produce a zero
+gradient instead of an empty reduction; and `unsafe=True` skips a bounds check
+that would otherwise copy the offsets to the host once per call, undoing the
+win. Accumulating in fp32 is a free bonus — summing thousands of bf16 values in
+bf16 had left the bias gradient ~19% off a float64 reference, and this lands
+within 0.3%.
+
+The general lesson: a cheap forward can hide an expensive backward, and the
+NVTX range will not show it, because the launch is cheap either way.
 
 **Where `fc2`'s bias goes.** It is **replicated** across the TP group, so it
 must be added *after* the all-reduce, exactly as `RowParallelLinear` does.
@@ -431,8 +491,12 @@ so [`tools/check_grouped_experts.py`](tools/check_grouped_experts.py) builds
 both from one seed — the stacked weights come out bit-identical to the
 per-expert ones — and compares them against an **fp32 sequential reference**
 rather than against each other, since both fast paths run in bf16 and last-bit
-disagreement is expected. It also asserts a zero-token expert receives exactly
-zero weight gradient, and times the two.
+disagreement is expected. The bias gradients get their own rows, because the
+grouped path does not get them from a GEMM but from the segment sum above — a
+different reduction, in a different accumulation dtype. It also asserts a
+zero-token expert receives exactly zero gradient for *all three* of its tensors
+(the empty segment is the case a segment sum is most likely to get wrong), and
+times the two.
 
 ```bash
 python -m tools.check_grouped_experts                       # math only
@@ -440,34 +504,40 @@ torchrun --standalone --nproc-per-node 2 \
     -m tools.check_grouped_experts --tensor-model-parallel-size 2   # + collectives
 ```
 
-On 4×H100 with `tp=2`, 8 experts, 4096 routed rows:
+On 4×H100 with `tp=2`, 8 experts, 65536 routed rows:
 
 ```
 [ok] stacked weights are bit-identical to the per-expert weights
-tokens per expert: [0, 3, 808, 300, 996, 992, 351, 646]
+tokens per expert: [0, 3, 12946, 4811, 15954, 15898, 5633, 10291]
 
 === error vs the fp32 sequential reference (bf16 autocast) ===
 quantity                  sequential       grouped
-output                      4.46e-03      4.58e-03   [ok]
-d(input)                    4.79e-03      4.79e-03   [ok]
-d(fc1_weight)               6.88e-03      6.01e-03   [ok]
+output                      4.76e-03      5.26e-03   [ok]
+d(input)                    4.26e-03      4.26e-03   [ok]
+d(fc1_weight)               5.79e-03      5.33e-03   [ok]
+d(fc1_bias)                 4.79e-03      5.12e-03   [ok]
+d(fc2_bias)                 0.00e+00      3.37e-06   [ok]
 
-zero-token expert 0 weight-grad max = 0.000e+00 [ok]
+zero-token expert 0 weight-grad   max = 0.000e+00 [ok]
+zero-token expert 0 fc1-bias-grad max = 0.000e+00 [ok]
+zero-token expert 0 fc2-bias-grad max = 0.000e+00 [ok]
 
-  sequential loop :    3.70 ms
-  grouped GEMM    :    0.76 ms   (4.89x faster)
+  sequential loop :    4.75 ms
+  grouped GEMM    :    0.85 ms   (5.60x faster)
 ```
 
 Grouped is no further from fp32 than sequential is, so this is a pure
-performance change. End to end on the [Part 7](#part-7--how-to-run) config, the
-two produce the same loss curve and the step gets **~1.8× faster**:
+performance change. End to end at batch 128 on 4×H100 the loss curves agree to
+four decimals, and the bias-gather backward is the difference between a win and
+a regression:
 
-| step | loss (sequential) | loss (grouped) |
-| --- | --- | --- |
-| 10 | 10.7715 | 10.7715 |
-| 20 | 10.0775 | 10.0773 |
-| 30 | 9.5377 | 9.5378 |
-| **throughput** | **74.5k tok/s** | **135.8k tok/s** |
+| step | sequential | grouped (raw gather) | grouped |
+| --- | --- | --- | --- |
+| 4 | 11.0009 | 11.0008 | 11.0008 |
+| 8 | 10.8044 | 10.8043 | 10.8044 |
+| 12 | 10.4968 | 10.4966 | 10.4967 |
+| 16 | 10.1951 | 10.1951 | 10.1951 |
+| **throughput** | **476k tok/s** | **283k tok/s** | **586k tok/s** |
 
 > **Note.** The stacked layout changes state-dict keys
 > (`experts.local_experts.3.fc1.weight` becomes a slice of `experts.fc1_weight`),
@@ -525,7 +595,6 @@ MoE: 8 experts, top-2, every 1 layer(s), aux_loss_coeff=0.01, experts=grouped GE
 | `--moe-aux-loss-coeff` | load-balancing loss weight (`0` disables) | `1e-2` |
 | `--moe-layer-freq` | `1`=all layers MoE; `N`=every Nth | `1` |
 | `--moe-grouped-gemm` | run the expert bank as two grouped GEMMs instead of a Python loop ([Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)) | off |
-
 ### On the cluster
 
 Use the [`cog`](cli-guide.md) CLI to run on Slurm. These nodes have 4 GPUs each,
