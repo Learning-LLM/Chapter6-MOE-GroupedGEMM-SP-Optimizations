@@ -17,7 +17,7 @@
 
 ## Optimizations
 
-Two companion reports profile this code and make it faster. Each one is a
+Three companion reports profile this code and make it faster. Each one is a
 self-contained investigation — what was measured, what the measurement got
 wrong, and what fixed it.
 
@@ -25,13 +25,17 @@ wrong, and what fixed it.
 | --- | --- | --- | --- |
 | 1 | [**SegmentBroadcast**](optimization1-SegmentBroadcast.md) | `--moe-grouped-gemm` was a **1.7x regression**, not a win: the per-expert bias gather's autograd-derived backward (`indexing_backward_kernel`) was taking 114 ms a step, 55% of all GPU time. Telling autograd the index is sorted turns it into a segment sum. | 283k → **586k tok/s** |
 | 2 | [**A Triton kernel for the segment sum**](optimization2-TritonKernelSegmentBroadcast.md) | `torch.segment_reduce` was still **96x off the memory-bandwidth floor**, because it parallelises over the 4096 output elements rather than the 65536 rows. Two Triton kernels parallelise over rows instead. Doubles as a from-scratch Triton tutorial. | 573k → **701k tok/s** |
+| 3 | [**Gradient sync**](optimization3-GradientSync.md) | `sync_gradients` issued **90 separate NCCL collectives a step**, one per parameter tensor, whose cost is flat in message size and independent of batch size. Coalescing them into 2, flattening those into 25 MiB buckets and firing the buckets from autograd hooks takes the sync from 2.55 ms to 0.40 ms and hides 48% of it inside backward. Then the largest win turns out to be three lines switching AdamW to its fused kernel. | batch 8: 139k → **166k tok/s** |
 
-Both are pure performance changes: loss curves agree to four decimal places
-across every variant. Between them they also make three methodological points
+All three are pure performance changes: loss curves agree to four decimal places
+across every variant, the two optional flags in report 3 aside — those change
+the arithmetic of the optimizer update rather than the gradients, and move the
+loss in the fourth decimal. Between them they also make four methodological points
 worth more than the speedups — an NVTX range measures CPU time and will flatter
 any change that reduces kernel launches; rising GPU utilisation is a ratio and
-is not evidence of a speedup; and when autograd derives a backward, it derives a
-general one.
+is not evidence of a speedup; when autograd derives a backward, it derives a
+general one; and a change can be real, correctly measured, and still worth
+nothing, because CPU work is free whenever the GPU is the bottleneck.
 
 ---
 

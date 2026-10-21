@@ -32,6 +32,8 @@ from model.transformer import Transformer
 
 from .dataset import DatasetArgs, PackedTextDataset
 from .distributed import (
+    DEFAULT_GRAD_BUCKET_SIZE_MB,
+    GRAD_SYNC_IMPLS,
     cleanup,
     get_local_rank,
     get_world_size,
@@ -164,6 +166,38 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--output-dir", default="checkpoints")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--grad-sync-impl",
+        choices=GRAD_SYNC_IMPLS,
+        default="serial",
+        help="How to issue the data-parallel gradient all-reduce. All choices "
+        "compute the same gradients and differ only in the number, size and "
+        "placement of the collectives; 'serial' is the one-all-reduce-per-tensor "
+        "reference. Use tools/check_grad_sync.py to A/B them.",
+    )
+    parser.add_argument(
+        "--grad-bucket-size-mb",
+        type=int,
+        default=DEFAULT_GRAD_BUCKET_SIZE_MB,
+        help="Flat-buffer size for the bucketing grad-sync impls. Larger "
+        "buckets use the wire more efficiently; smaller ones leave more "
+        "collectives to overlap with backward. Ignored by 'serial' and "
+        "'coalesced'.",
+    )
+    parser.add_argument(
+        "--clip-from-buckets",
+        action="store_true",
+        help="Take the gradient-clipping norm over the flat gradient buckets "
+        "instead of over every parameter. Requires a --grad-sync-impl whose "
+        "buckets own the gradients ('bucketed-views' and later); falls back to "
+        "the stock clip otherwise.",
+    )
+    parser.add_argument(
+        "--fused-optimizer",
+        action="store_true",
+        help="Use AdamW's fused CUDA kernel (one launch for the whole update) "
+        "instead of the default foreach path.",
+    )
     parser.add_argument("--no-amp", action="store_true", help="Disable mixed precision.")
     parser.add_argument(
         "--no-nvtx",
@@ -346,6 +380,10 @@ def main() -> None:
             save_every=args.save_every,
             seed=args.seed,
             use_amp=not args.no_amp,
+            grad_sync_impl=args.grad_sync_impl,
+            grad_bucket_size_mb=args.grad_bucket_size_mb,
+            clip_from_buckets=args.clip_from_buckets,
+            fused_optimizer=args.fused_optimizer,
             profile_start_step=args.profile_start_step,
             profile_stop_step=args.profile_stop_step,
             profile_ranks=args.profile_ranks,

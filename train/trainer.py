@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -31,15 +31,19 @@ from model.pipeline_parallel import forward_backward_pipelining_without_interlea
 from model.transformer import Transformer
 
 from .distributed import (
+    DEFAULT_GRAD_BUCKET_SIZE_MB,
     all_reduce_mean,
+    clip_grad_norm,
     get_data_parallel_rank,
     get_data_parallel_world_size,
     get_pipeline_model_parallel_world_size,
     get_world_size,
     is_distributed,
     is_main_process,
+    resolve_grad_sync_impl,
     sync_gradients,
     verify_initial_parameter_consistency,
+    zero_gradients,
 )
 from .profiling import CaptureRange
 
@@ -62,6 +66,16 @@ class TrainArgs:
     save_every: int = 500
     seed: int = 0
     use_amp: bool = True
+    # How the data-parallel gradient all-reduce is issued; see GRAD_SYNC_IMPLS
+    # in train/distributed.py. Every choice computes the same gradients.
+    grad_sync_impl: str = "serial"
+    # Flat-buffer size for the bucketing impls; ignored by the others.
+    grad_bucket_size_mb: int = DEFAULT_GRAD_BUCKET_SIZE_MB
+    # Take the gradient-clipping norm over the flat buckets instead of over
+    # every parameter. Needs a grad_sync_impl that owns the gradients.
+    clip_from_buckets: bool = False
+    # AdamW's fused multi-tensor CUDA kernel instead of the foreach path.
+    fused_optimizer: bool = False
     # Nsight capture window (1-based, inclusive). None disables it; see
     # train/profiling.py for the matching nsys flags.
     profile_start_step: int | None = None
@@ -96,12 +110,35 @@ def _build_optimizer(model: torch.nn.Module, args: TrainArgs) -> torch.optim.Ada
         {"params": decay, "weight_decay": args.weight_decay},
         {"params": no_decay, "weight_decay": 0.0},
     ]
-    return torch.optim.AdamW(groups, lr=args.learning_rate, betas=(args.beta1, args.beta2))
+    # The fused kernel does the whole update for every parameter in one launch
+    # instead of one per tensor per operation. It needs every parameter on CUDA,
+    # so a CPU run silently keeps the default path rather than raising.
+    fused = args.fused_optimizer and all(p.is_cuda for p in model.parameters())
+    return torch.optim.AdamW(
+        groups, lr=args.learning_rate, betas=(args.beta1, args.beta2), fused=fused
+    )
 
 
 def _log(msg: str) -> None:
     if is_main_process():
         print(msg, flush=True)
+
+
+def _log_peak_memory(device: torch.device) -> None:
+    """Peak allocation on this rank, which the grad-sync impls differ on.
+
+    Reserved as well as allocated: the staging buffers a copying grad-sync holds
+    are a real allocation, but whether they push the *reserved* total up depends
+    on what the caching allocator already had.
+    """
+    if device.type != "cuda":
+        return
+    mib = 1024**2
+    print(
+        f"peak CUDA memory: {torch.cuda.max_memory_allocated(device) / mib:.1f} MiB "
+        f"allocated, {torch.cuda.max_memory_reserved(device) / mib:.1f} MiB reserved",
+        flush=True,
+    )
 
 
 def _save_checkpoint(model: Transformer, path: Path, step: int) -> None:
@@ -188,6 +225,17 @@ def train(
     device: torch.device,
 ) -> None:
     pp_size = get_pipeline_model_parallel_world_size()
+    # Resolve the grad-sync choice before either loop starts. Only the pipeline
+    # path runs backward more than once per optimizer step: the single-stage
+    # loop treats each batch as one micro-batch regardless of
+    # ``num_microbatches``, which is a pipeline-only knob.
+    args = replace(
+        args,
+        grad_sync_impl=resolve_grad_sync_impl(
+            args.grad_sync_impl,
+            backward_passes_per_step=args.num_microbatches if pp_size > 1 else 1,
+        ),
+    )
     if pp_size > 1:
         _train_pipeline(model, dataset, args, device)
     else:
@@ -263,7 +311,12 @@ def _train_single_stage(
                 lr = _lr_at(step, args)
                 _set_lr(optimizer, lr)
 
-                optimizer.zero_grad(set_to_none=True)
+                zero_gradients(
+                    model,
+                    optimizer,
+                    args.grad_sync_impl,
+                    bucket_size_mb=args.grad_bucket_size_mb,
+                )
 
                 with nvtx_range("forward"):
                     with torch.amp.autocast(
@@ -287,20 +340,46 @@ def _train_single_stage(
                 if scaler.is_enabled():
                     with nvtx_range("backward"):
                         scaler.scale(loss).backward()
-                        scaler.unscale_(optimizer)
                     with nvtx_range("grad-sync"):
-                        sync_gradients(model)
+                        sync_gradients(
+                            model,
+                            impl=args.grad_sync_impl,
+                            bucket_size_mb=args.grad_bucket_size_mb,
+                        )
+                        # Unscale *after* the reduce, not before. An overlapping
+                        # impl has collectives in flight from inside backward, so
+                        # there is no "before" left to unscale in. Averaging and
+                        # scaling commute, so the result is the same either way,
+                        # and overflow is still caught: unscale_ sets found_inf
+                        # from whatever it sees here.
+                        scaler.unscale_(optimizer)
                     with nvtx_range("optimizer"):
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                        clip_grad_norm(
+                            model,
+                            args.grad_clip,
+                            args.grad_sync_impl,
+                            bucket_size_mb=args.grad_bucket_size_mb,
+                            from_buckets=args.clip_from_buckets,
+                        )
                         scaler.step(optimizer)
                         scaler.update()
                 else:
                     with nvtx_range("backward"):
                         loss.backward()
                     with nvtx_range("grad-sync"):
-                        sync_gradients(model)
+                        sync_gradients(
+                            model,
+                            impl=args.grad_sync_impl,
+                            bucket_size_mb=args.grad_bucket_size_mb,
+                        )
                     with nvtx_range("optimizer"):
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                        clip_grad_norm(
+                            model,
+                            args.grad_clip,
+                            args.grad_sync_impl,
+                            bucket_size_mb=args.grad_bucket_size_mb,
+                            from_buckets=args.clip_from_buckets,
+                        )
                         optimizer.step()
 
             capture.step_end(step)
@@ -348,6 +427,7 @@ def _train_single_stage(
         final = output_dir / f"final_pp0_tp{tp_rank}.pt"
         _save_checkpoint(model, final, step)
     _log("training done; final checkpoint shards written (one per TP rank)")
+    _log_peak_memory(device)
 
 
 def _train_pipeline(
@@ -432,7 +512,12 @@ def _train_pipeline(
         with nvtx_range(f"train-step {step + 1}"):
             lr = _lr_at(step, args)
             _set_lr(optimizer, lr)
-            optimizer.zero_grad(set_to_none=True)
+            zero_gradients(
+                model,
+                optimizer,
+                args.grad_sync_impl,
+                bucket_size_mb=args.grad_bucket_size_mb,
+            )
 
             # The schedule pushes its own warmup / 1F1B / cooldown and
             # per-micro-batch ranges inside this one.
@@ -449,9 +534,19 @@ def _train_pipeline(
             )
 
             with nvtx_range("grad-sync"):
-                sync_gradients(model)
+                sync_gradients(
+                    model,
+                    impl=args.grad_sync_impl,
+                    bucket_size_mb=args.grad_bucket_size_mb,
+                )
             with nvtx_range("optimizer"):
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                clip_grad_norm(
+                    model,
+                    args.grad_clip,
+                    args.grad_sync_impl,
+                    bucket_size_mb=args.grad_bucket_size_mb,
+                    from_buckets=args.clip_from_buckets,
+                )
                 optimizer.step()
 
         capture.step_end(step)
@@ -504,3 +599,4 @@ def _train_pipeline(
         _save_checkpoint(model, final, args.num_steps)
     if is_logger:
         print(f"training done ({pp_size}-stage pipeline)", flush=True)
+        _log_peak_memory(device)
