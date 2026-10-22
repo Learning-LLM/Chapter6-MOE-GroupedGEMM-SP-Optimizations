@@ -60,6 +60,9 @@ class TransformerConfig:
     # unlike "triton_atomic"); it falls back to "torch" wherever Triton cannot
     # run. Only consulted when moe_grouped_gemm is on.
     moe_segment_sum_backend: str = "triton_split"
+    # Run the router, the TP routing sync and dispatch/combine through
+    # torch.compile, fusing ~60 tiny kernels per layer into a handful.
+    moe_compile_routing: bool = False
     # 1 -> every layer is MoE; N -> every Nth layer is MoE (the rest stay dense).
     moe_layer_freq: int = 1
 

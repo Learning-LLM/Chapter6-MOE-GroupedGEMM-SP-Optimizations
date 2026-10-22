@@ -25,6 +25,7 @@ from ..config import TransformerConfig
 from ..nvtx import nvtx_range
 from .moe_utils import (
     MoEAuxLossAutoScaler,
+    compiled_route,
     compute_aux_loss_scores,
     save_aux_loss_for_logging,
     switch_load_balancing_loss_func,
@@ -88,12 +89,34 @@ class TopKRouter(nn.Module):
         probs = MoEAuxLossAutoScaler.apply(probs, aux_loss)
         return probs
 
+    def _forward_compiled(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Same routing as the eager path, traced into one fused graph."""
+        aux_coeff = self.aux_loss_coeff if self.training else 0.0
+        z_coeff = (self.z_loss_coeff or 0.0) if self.training else 0.0
+        with nvtx_range("route-compiled"):
+            probs, routing_map, side_loss, aux_loss_unscaled = compiled_route(
+                x,
+                self.weight,
+                self.topk,
+                self.score_function,
+                self.use_pre_softmax,
+                aux_coeff,
+                z_coeff,
+            )
+        if aux_loss_unscaled is not None:
+            save_aux_loss_for_logging(aux_loss_unscaled)
+        if side_loss is not None:
+            probs = MoEAuxLossAutoScaler.apply(probs, side_loss)
+        return probs, routing_map
+
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Route a ``(num_tokens, d_model)`` batch of tokens.
 
         Returns ``(probs, routing_map)`` both shaped ``(num_tokens, num_experts)``:
         the sparse combine weights and the boolean expert-selection mask.
         """
+        if self.config.moe_compile_routing:
+            return self._forward_compiled(x)
         with nvtx_range("gating"):
             logits = self.gating(x)
         with nvtx_range("z-loss"):

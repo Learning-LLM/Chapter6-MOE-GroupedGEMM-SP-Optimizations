@@ -39,6 +39,7 @@ from ..mappings import (
 )
 from ..nvtx import nvtx_range
 from .experts import build_experts
+from .moe_utils import compiled_pack_routing, compiled_unpack_routing
 from .router import TopKRouter
 from .token_dispatcher import MoETokenDispatcher
 
@@ -49,7 +50,9 @@ class MoELayer(nn.Module):
         self.config = config
         self.router = TopKRouter(config)
         self.token_dispatcher = MoETokenDispatcher(
-            num_experts=config.num_moe_experts, topk=config.moe_router_topk
+            num_experts=config.num_moe_experts,
+            topk=config.moe_router_topk,
+            compiled=config.moe_compile_routing,
         )
         # Sequential per-expert MLPs, or one grouped GEMM over the whole bank.
         self.experts = build_experts(config)
@@ -83,6 +86,13 @@ class MoELayer(nn.Module):
 
         group = mpu.get_tensor_model_parallel_group()
         src = dist.get_rank() - mpu.get_tensor_model_parallel_rank()
+
+        if self.config.moe_compile_routing:
+            # Mask and probs travel in one buffer: one broadcast, and the
+            # pack/unpack each fuse into a single kernel.
+            packed = compiled_pack_routing(probs, routing_map)
+            dist.broadcast(packed, src=src, group=group)
+            return compiled_unpack_routing(probs, packed)
 
         map_int = routing_map.int().contiguous()
         dist.broadcast(map_int, src=src, group=group)

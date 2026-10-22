@@ -149,6 +149,14 @@ def parse_args() -> argparse.Namespace:
         "cannot run; 'triton_split' is the one that stays bitwise "
         "reproducible.",
     )
+    parser.add_argument(
+        "--moe-compile-routing",
+        action="store_true",
+        help="torch.compile the router (gate, top-k, aux/z losses), the TP "
+        "routing sync and the dispatch/combine permutation, fusing the many "
+        "tiny kernels of each into a few. Same math; the first step pays the "
+        "compile time.",
+    )
 
     parser.add_argument("--num-steps", type=int, default=1000)
     parser.add_argument(
@@ -337,6 +345,7 @@ def main() -> None:
             moe_layer_freq=args.moe_layer_freq,
             moe_grouped_gemm=args.moe_grouped_gemm,
             moe_segment_sum_backend=args.moe_segment_sum_backend,
+            moe_compile_routing=args.moe_compile_routing,
         )
         if is_main_process() and args.num_moe_experts is not None:
             print(
@@ -348,7 +357,8 @@ def main() -> None:
                     f", segment_sum={args.moe_segment_sum_backend}"
                     if args.moe_grouped_gemm
                     else ""
-                ),
+                )
+                + (", compiled routing" if args.moe_compile_routing else ""),
                 flush=True,
             )
         if is_main_process() and config.vocab_size != dataset.vocab_size:

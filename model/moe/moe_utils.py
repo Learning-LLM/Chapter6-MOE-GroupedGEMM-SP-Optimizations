@@ -241,3 +241,131 @@ def unpermute(
         0, sorted_indices.unsqueeze(1).expand(-1, hidden), permuted_tokens
     )
     return output_tokens
+
+
+# --------------------------------------------------------------------------- #
+# Compiled routing (``--moe-compile-routing``).
+#
+# The router, the TP routing sync and the permute/unpermute pair are a long
+# chain of tiny elementwise / reduction ops on (num_tokens, num_experts)-sized
+# tensors: ~60 kernel launches per layer for a fraction of a millisecond of GPU
+# work, so the step is bound by Python and launch overhead, not by the GPU.
+# The functions below restate the same math as *pure* functions — no autograd
+# Functions, no logging side effects, no data-dependent output shapes — so that
+# ``torch.compile(fullgraph=True)`` can trace each one into a single graph and
+# Inductor can fuse it (forward and backward) into a handful of kernels. The
+# side effects (aux-loss autoscaler, logging, the broadcast) stay in eager
+# around them.
+#
+# The one rewrite that is not a plain transcription is the combine weights:
+# ``unpermute`` gathers them with ``masked_select``, whose output length depends
+# on the data. Here they are gathered by index instead. ``permute``'s stable
+# descending argsort of the (expert, token) mask lists the selected slots in
+# exactly the row-major order ``masked_select`` would, and every token selects
+# exactly ``topk`` experts, so the first ``num_out_tokens`` sorted positions are
+# precisely the selected slots: ``flat // T`` is the expert and ``flat % T`` the
+# token of each permuted row.
+# --------------------------------------------------------------------------- #
+
+
+def route(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    topk: int,
+    score_function: str,
+    use_pre_softmax: bool,
+    aux_loss_coeff: float,
+    z_loss_coeff: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Gate, top-k and both load-balancing losses as one side-effect-free graph.
+
+    Pass a coefficient of 0 to skip that loss (e.g. in eval). Returns
+    ``(probs, routing_map, side_loss, aux_loss_unscaled)``: ``side_loss`` is the
+    sum of the enabled losses, to be attached to ``probs`` with
+    :class:`MoEAuxLossAutoScaler` (both losses only ever reach the gate through
+    ``logits``, so one autoscaler on ``probs`` injects the same gradient as the
+    eager path's two), and ``aux_loss_unscaled`` is the value to log. Either is
+    ``None`` when no loss is enabled.
+    """
+    logits = torch.nn.functional.linear(x.float(), weight.float())
+    probs, routing_map = topk_routing_with_score_function(
+        logits, topk, use_pre_softmax=use_pre_softmax, score_function=score_function
+    )
+
+    side_loss = None
+    aux_loss_unscaled = None
+    if aux_loss_coeff > 0:
+        scores, aux_routing_map = compute_aux_loss_scores(logits, topk, score_function)
+        aux_loss = switch_load_balancing_loss_func(
+            probs=scores,
+            tokens_per_expert=aux_routing_map.sum(dim=0),
+            total_num_tokens=logits.shape[0],
+            topk=topk,
+            num_experts=logits.shape[1],
+            moe_aux_loss_coeff=aux_loss_coeff,
+        )
+        side_loss = aux_loss
+        aux_loss_unscaled = (aux_loss / aux_loss_coeff).detach()
+    if z_loss_coeff > 0:
+        z_loss = z_loss_func(logits, z_loss_coeff)
+        side_loss = z_loss if side_loss is None else side_loss + z_loss
+    return probs, routing_map, side_loss, aux_loss_unscaled
+
+
+def pack_routing(probs: torch.Tensor, routing_map: torch.Tensor) -> torch.Tensor:
+    """``(T, 2E)`` buffer holding ``probs`` and the 0/1 mask, for one broadcast."""
+    return torch.cat([probs.detach(), routing_map.to(probs.dtype)], dim=1)
+
+
+def unpack_routing(
+    probs: torch.Tensor, packed: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Take the broadcast routing, keeping the gradient on this rank's ``probs``."""
+    num_experts = probs.shape[1]
+    probs_src = packed[:, :num_experts]
+    routing_map = packed[:, num_experts:].bool()
+    return probs + (probs_src - probs).detach(), routing_map
+
+
+def permute_indexed(
+    tokens: torch.Tensor,
+    probs: torch.Tensor,
+    routing_map: torch.Tensor,
+    num_out_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`permute`, also gathering the combine weights in permuted order.
+
+    Returns ``(permuted_tokens, permuted_probs, sorted_indices,
+    tokens_per_expert)``; ``permuted_probs`` is what :func:`unpermute` would
+    have computed with ``masked_select``.
+    """
+    num_tokens = tokens.shape[0]
+    tokens_per_expert = routing_map.sum(dim=0)
+    flat = torch.argsort(
+        routing_map.bool().T.reshape(-1).int(), descending=True, stable=True
+    )[:num_out_tokens]
+    sorted_indices = flat % num_tokens
+    permuted_probs = probs[sorted_indices, flat // num_tokens]
+    permuted_tokens = tokens.index_select(0, sorted_indices)
+    return permuted_tokens, permuted_probs, sorted_indices, tokens_per_expert
+
+
+def unpermute_indexed(
+    permuted_tokens: torch.Tensor,
+    permuted_probs: torch.Tensor,
+    sorted_indices: torch.Tensor,
+    num_tokens: int,
+) -> torch.Tensor:
+    """:func:`unpermute` with the combine weights already in permuted order."""
+    weighted = permuted_tokens * permuted_probs.unsqueeze(-1).type_as(permuted_tokens)
+    output = weighted.new_zeros(num_tokens, weighted.shape[1])
+    return output.index_add(0, sorted_indices, weighted)
+
+
+# ``torch.compile`` is lazy: nothing is traced until the first call, so building
+# these at import costs nothing for runs that leave the flag off.
+compiled_route = torch.compile(route, fullgraph=True)
+compiled_pack_routing = torch.compile(pack_routing, fullgraph=True)
+compiled_unpack_routing = torch.compile(unpack_routing, fullgraph=True)
+compiled_permute_indexed = torch.compile(permute_indexed, fullgraph=True)
+compiled_unpermute_indexed = torch.compile(unpermute_indexed, fullgraph=True)
