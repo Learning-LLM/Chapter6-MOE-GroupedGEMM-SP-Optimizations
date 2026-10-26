@@ -34,6 +34,7 @@ from .dataset import DatasetArgs, PackedTextDataset
 from .distributed import (
     DEFAULT_GRAD_BUCKET_SIZE_MB,
     GRAD_SYNC_IMPLS,
+    GRAD_SYNC_OVERLAP_IMPLS,
     cleanup,
     get_local_rank,
     get_world_size,
@@ -206,6 +207,22 @@ def parse_args() -> argparse.Namespace:
         help="Use AdamW's fused CUDA kernel (one launch for the whole update) "
         "instead of the default foreach path.",
     )
+    parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Capture forward + loss + backward as one CUDA graph and replay it "
+        "every step (gradient sync and the optimizer stay eager). Needs static "
+        "shapes and no host syncs inside the step: pp=1, dropout 0, bf16, a grad "
+        "sync that does not fire from backward hooks, and for MoE both "
+        "--moe-grouped-gemm and --moe-compile-routing.",
+    )
+    parser.add_argument(
+        "--cuda-graph-warmup-steps",
+        type=int,
+        default=3,
+        help="Eager training steps before the capture (compiles, autotunes and "
+        "creates the NCCL communicators, none of which may happen mid-capture).",
+    )
     parser.add_argument("--no-amp", action="store_true", help="Disable mixed precision.")
     parser.add_argument(
         "--no-nvtx",
@@ -238,6 +255,40 @@ def parse_args() -> argparse.Namespace:
     )
 
     return parser.parse_args()
+
+
+def _check_cuda_graph_args(args: argparse.Namespace) -> None:
+    """Refuse configurations that would sync, branch or reshape inside the capture."""
+    problems = []
+    if not torch.cuda.is_available():
+        problems.append("it needs CUDA")
+    if args.pipeline_model_parallel_size > 1:
+        problems.append("the pipeline schedule is not captured (needs pp=1)")
+    if args.dropout > 0:
+        problems.append(
+            "dropout's RNG would be frozen at capture, and the TP RNG tracker swaps "
+            "generator states on the host (needs --dropout 0)"
+        )
+    if not args.no_amp and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+        problems.append("fp16 AMP's GradScaler reads its scale on the host (needs bf16)")
+    if args.grad_sync_impl in GRAD_SYNC_OVERLAP_IMPLS:
+        problems.append(
+            f"--grad-sync-impl {args.grad_sync_impl} fires collectives from Python "
+            "hooks during backward; a replay would not run the hooks "
+            "(use serial, coalesced, bucketed or bucketed-views)"
+        )
+    if args.num_moe_experts is not None and not (
+        args.moe_grouped_gemm and args.moe_compile_routing
+    ):
+        problems.append(
+            "the MoE layer has data-dependent shapes and host syncs (masked_select, "
+            "tokens_per_expert.tolist()) unless both --moe-grouped-gemm and "
+            "--moe-compile-routing are set"
+        )
+    if args.cuda_graph_warmup_steps < 1:
+        problems.append("--cuda-graph-warmup-steps must be at least 1")
+    if problems:
+        raise SystemExit("--cuda-graph: " + "; ".join(problems))
 
 
 def main() -> None:
@@ -284,6 +335,9 @@ def main() -> None:
             f"--num-layers ({args.num_layers}) must be divisible by "
             f"--pipeline-model-parallel-size ({args.pipeline_model_parallel_size})"
         )
+
+    if args.cuda_graph:
+        _check_cuda_graph_args(args)
 
     device = setup(
         tensor_model_parallel_size=args.tensor_model_parallel_size,
@@ -394,6 +448,8 @@ def main() -> None:
             grad_bucket_size_mb=args.grad_bucket_size_mb,
             clip_from_buckets=args.clip_from_buckets,
             fused_optimizer=args.fused_optimizer,
+            cuda_graph=args.cuda_graph,
+            cuda_graph_warmup_steps=args.cuda_graph_warmup_steps,
             profile_start_step=args.profile_start_step,
             profile_stop_step=args.profile_stop_step,
             profile_ranks=args.profile_ranks,

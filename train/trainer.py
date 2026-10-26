@@ -38,6 +38,7 @@ from .distributed import (
     get_data_parallel_world_size,
     get_pipeline_model_parallel_world_size,
     get_world_size,
+    grad_buckets_for_impl,
     is_distributed,
     is_main_process,
     resolve_grad_sync_impl,
@@ -45,6 +46,7 @@ from .distributed import (
     verify_initial_parameter_consistency,
     zero_gradients,
 )
+from .cuda_graph import GraphedForwardBackward
 from .profiling import CaptureRange
 
 
@@ -76,6 +78,10 @@ class TrainArgs:
     clip_from_buckets: bool = False
     # AdamW's fused multi-tensor CUDA kernel instead of the foreach path.
     fused_optimizer: bool = False
+    # Capture forward + loss + backward as one CUDA graph after this many eager
+    # warmup steps, and replay it for every later step. See train/cuda_graph.py.
+    cuda_graph: bool = False
+    cuda_graph_warmup_steps: int = 3
     # Nsight capture window (1-based, inclusive). None disables it; see
     # train/profiling.py for the matching nsys flags.
     profile_start_step: int | None = None
@@ -290,6 +296,34 @@ def _train_single_stage(
     running_aux = 0.0
     running_tokens = 0
 
+    # The scale MoEAuxLossAutoScaler multiplies the aux-loss gradient by: the
+    # fp16 GradScaler scale, or 1.0 for bf16/fp32. One tensor for the whole run,
+    # updated in place. A captured backward reads it at a fixed address, and
+    # building a fresh one each step with torch.tensor(..., device=...) was a
+    # pageable host-to-device copy, which synchronizes the stream.
+    aux_scale = torch.ones((), device=device)
+    MoEAuxLossAutoScaler.set_loss_scale(aux_scale)
+
+    graphed = (
+        GraphedForwardBackward(
+            model,
+            _cross_entropy,
+            amp_dtype=amp_dtype,
+            amp_enabled=amp_enabled,
+            warmup_steps=args.cuda_graph_warmup_steps,
+        )
+        if args.cuda_graph
+        else None
+    )
+    # Once captured, the graph writes the gradients into tensors it allocated
+    # itself, overwriting them on every replay; resetting .grad to None would
+    # detach them. Bucket-owned gradients are the exception: the graph adds
+    # into the bucket views, so those still need zeroing (in place) each step.
+    grads_in_buckets = (
+        grad_buckets_for_impl(model, args.grad_sync_impl, args.grad_bucket_size_mb)
+        is not None
+    )
+
     while step < args.num_steps:
         if sampler is not None:
             sampler.set_epoch(epoch)
@@ -311,28 +345,33 @@ def _train_single_stage(
                 lr = _lr_at(step, args)
                 _set_lr(optimizer, lr)
 
-                zero_gradients(
-                    model,
-                    optimizer,
-                    args.grad_sync_impl,
-                    bucket_size_mb=args.grad_bucket_size_mb,
-                )
+                if graphed is None or not graphed.captured or grads_in_buckets:
+                    zero_gradients(
+                        model,
+                        optimizer,
+                        args.grad_sync_impl,
+                        bucket_size_mb=args.grad_bucket_size_mb,
+                    )
 
-                with nvtx_range("forward"):
-                    with torch.amp.autocast(
-                        device_type=device.type, dtype=amp_dtype, enabled=amp_enabled
-                    ):
-                        # input_ids: (B, S)  ->  logits: (B, S, V)
-                        # B = batch size, S = seq_len, V = vocab_size
-                        logits = model(input_ids)
-                        loss = _cross_entropy(logits, labels)
+                if graphed is not None:
+                    # Forward, loss and backward: eager while warming up, then
+                    # captured once, then a single graph launch per step.
+                    loss = graphed(input_ids, labels)
+                else:
+                    with nvtx_range("forward"):
+                        with torch.amp.autocast(
+                            device_type=device.type, dtype=amp_dtype, enabled=amp_enabled
+                        ):
+                            # input_ids: (B, S)  ->  logits: (B, S, V)
+                            # B = batch size, S = seq_len, V = vocab_size
+                            logits = model(input_ids)
+                            loss = _cross_entropy(logits, labels)
 
                 # The MoE aux loss is not added to `loss`; its gradient is injected
                 # during backward by MoEAuxLossAutoScaler. The scale it injects must
-                # match the gradient the main loss starts backward with: the fp16
-                # GradScaler scale, or 1.0 for bf16/fp32.
-                aux_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
-                MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(aux_scale, device=device))
+                # match the gradient the main loss starts backward with.
+                if scaler.is_enabled():
+                    aux_scale.fill_(scaler.get_scale())
 
                 # Autograd replays the graph from C++, so the module-level ranges
                 # do not nest under here: everything backward launches lands in
@@ -364,8 +403,9 @@ def _train_single_stage(
                         scaler.step(optimizer)
                         scaler.update()
                 else:
-                    with nvtx_range("backward"):
-                        loss.backward()
+                    if graphed is None:
+                        with nvtx_range("backward"):
+                            loss.backward()
                     with nvtx_range("grad-sync"):
                         sync_gradients(
                             model,

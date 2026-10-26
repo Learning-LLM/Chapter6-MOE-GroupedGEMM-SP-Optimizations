@@ -91,8 +91,11 @@ class MultiHeadAttention(nn.Module):
             # attn is over this rank's *own* heads (num_heads_per_partition), a
             # tensor-parallel region: fork to the tp-rank-offset RNG so the mask over
             # the full head set is i.i.d. rather than the same pattern on every rank.
-            with tensor_model_parallel_rng():
-                attn = self.attn_dropout(attn)
+            # p == 0 draws nothing, so skip the fork: swapping generator states is
+            # a host-side read of the CUDA RNG, which a CUDA graph capture forbids.
+            if self.attn_dropout.p > 0:
+                with tensor_model_parallel_rng():
+                    attn = self.attn_dropout(attn)
 
         with nvtx_range("attn-v"):
             context = torch.matmul(attn, v)
