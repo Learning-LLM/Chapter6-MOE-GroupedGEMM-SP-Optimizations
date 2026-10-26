@@ -17,7 +17,7 @@
 
 ## Optimizations
 
-Three companion reports profile this code and make it faster. Each one is a
+Five companion reports profile this code and make it faster. Each one is a
 self-contained investigation — what was measured, what the measurement got
 wrong, and what fixed it.
 
@@ -26,8 +26,10 @@ wrong, and what fixed it.
 | 1 | [**SegmentBroadcast**](optimization1-SegmentBroadcast.md) | `--moe-grouped-gemm` was a **1.7x regression**, not a win: the per-expert bias gather's autograd-derived backward (`indexing_backward_kernel`) was taking 114 ms a step, 55% of all GPU time. Telling autograd the index is sorted turns it into a segment sum. | 283k → **586k tok/s** |
 | 2 | [**A Triton kernel for the segment sum**](optimization2-TritonKernelSegmentBroadcast.md) | `torch.segment_reduce` was still **96x off the memory-bandwidth floor**, because it parallelises over the 4096 output elements rather than the 65536 rows. Two Triton kernels parallelise over rows instead. Doubles as a from-scratch Triton tutorial. | 573k → **701k tok/s** |
 | 3 | [**Gradient sync**](optimization3-GradientSync.md) | `sync_gradients` issued **90 separate NCCL collectives a step**, one per parameter tensor, whose cost is flat in message size and independent of batch size. Coalescing them into 2, flattening those into 25 MiB buckets and firing the buckets from autograd hooks takes the sync from 2.55 ms to 0.40 ms and hides 48% of it inside backward. Then the largest win turns out to be three lines switching AdamW to its fused kernel. | batch 8: 139k → **166k tok/s** |
+| 4 | [**Compiled routing**](optimization4-CompiledRouting.md) | The router, the TP routing sync and dispatch/combine launched **232 tiny kernels a step** in the forward pass for 3 ms of GPU work, and `masked_select` in `combine` hid a host sync that blocked the CPU for ~650 µs per layer. `--moe-compile-routing` restates each stage as a pure function and fuses it with `torch.compile`; an index-based gather replaces the `masked_select`. | batch 8: 134k → **143k tok/s** |
+| 5 | [**CUDA graphs**](optimization5-CudaGraphs.md) | A batch-8 step still issued **~950 kernel launches**: 30 ms of CPU to queue 10 ms of GPU work. `--cuda-graph` captures forward, loss and backward once and replays them with a single launch per step. No fixed expert capacity is needed, because grouped GEMM plus compiled routing already makes every MoE shape static. Doubles as an introduction to warmup, capture and replay. | batch 8: 176k → **370k tok/s** |
 
-All three are pure performance changes: loss curves agree to four decimal places
+All five are pure performance changes: loss curves agree to four decimal places
 across every variant, the two optional flags in report 3 aside — those change
 the arithmetic of the optimizer update rather than the gradients, and move the
 loss in the fourth decimal. Between them they also make four methodological points
@@ -35,7 +37,10 @@ worth more than the speedups — an NVTX range measures CPU time and will flatte
 any change that reduces kernel launches; rising GPU utilisation is a ratio and
 is not evidence of a speedup; when autograd derives a backward, it derives a
 general one; and a change can be real, correctly measured, and still worth
-nothing, because CPU work is free whenever the GPU is the bottleneck.
+nothing, because CPU work is free whenever the GPU is the bottleneck. Report 5
+is the clearest case of the last point: the same CUDA graph that doubles
+throughput at batch 8 is worth 1.2% at batch 128, where the GPU was already
+busy 97% of the step.
 
 ---
 
@@ -595,6 +600,23 @@ The startup banner tells you which expert path is live:
 MoE: 8 experts, top-2, every 1 layer(s), aux_loss_coeff=0.01, experts=grouped GEMM
 ```
 
+### The fastest configuration
+
+With every optimization on, forward and backward run as one CUDA graph
+([Optimization 5](optimization5-CudaGraphs.md)). The graph needs grouped GEMM,
+compiled routing, dropout 0, and a gradient sync that does not fire from
+autograd hooks:
+
+```bash
+torchrun --standalone --nproc_per_node=4 -m train.train \
+    --tensor-model-parallel-size 2 --sequence-parallel \
+    --num-moe-experts 8 --moe-router-topk 2 --dropout 0.0 \
+    --num-layers 4 --d-model 512 --num-heads 8 --d-ff 1024 \
+    --num-steps 500 --batch-size 8 --seq-len 256 \
+    --moe-grouped-gemm --moe-compile-routing \
+    --grad-sync-impl coalesced --fused-optimizer --cuda-graph
+```
+
 **Key flags**
 
 | Flag | Meaning | Default |
@@ -608,6 +630,11 @@ MoE: 8 experts, top-2, every 1 layer(s), aux_loss_coeff=0.01, experts=grouped GE
 | `--moe-layer-freq` | `1`=all layers MoE; `N`=every Nth | `1` |
 | `--moe-grouped-gemm` | run the expert bank as two grouped GEMMs instead of a Python loop ([Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)) | off |
 | `--moe-segment-sum-backend` | `torch`, `triton_split` or `triton_atomic` for the per-expert bias gradient ([Optimization 2](optimization2-TritonKernelSegmentBroadcast.md)) | `triton_split` |
+| `--grad-sync-impl` | how the data-parallel gradient all-reduce is issued: `serial`, `coalesced`, `bucketed`, `bucketed-views`, `overlapped`, `fused` ([Optimization 3](optimization3-GradientSync.md)) | `serial` |
+| `--fused-optimizer` | AdamW's fused CUDA kernel instead of the foreach path ([Optimization 3](optimization3-GradientSync.md)) | off |
+| `--moe-compile-routing` | `torch.compile` the router, routing sync and dispatch/combine ([Optimization 4](optimization4-CompiledRouting.md)) | off |
+| `--cuda-graph` | capture forward + loss + backward as one CUDA graph and replay it every step ([Optimization 5](optimization5-CudaGraphs.md)) | off |
+| `--cuda-graph-warmup-steps` | eager steps before the capture | `3` |
 
 ### On the cluster
 
